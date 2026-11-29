@@ -1,28 +1,32 @@
 ﻿from __future__ import annotations
 
-from app.utils.qt_compat import QDate, Signal
+from app.utils.qt_compat import QDate, Qt, Signal, dialog_exec
 from app.utils.qt_compat import (
     QComboBox,
     QDateEdit,
     QFormLayout,
-    QGroupBox,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from app.ui.primitives import CardFrame
+from app.ui.ui_helpers import configure_date_edit, create_readonly_target_item
+from app.ui.weekly_target_dialog import WeeklyTargetDialog
 from app.utils.date_utils import settlement_cycle_for_date
-from app.utils.validators import validate_non_negative_decimal_input
 
 
 class AdminTeamManageTab(QWidget):
     team_changed = Signal()
+    targets_saved = Signal()
 
     STATUS_ALL = "全部"
     STATUS_ACTIVE = "启用中"
@@ -34,6 +38,7 @@ class AdminTeamManageTab(QWidget):
         team_service,
         operator_getter=None,
         settlement_cycle_service=None,
+        weekly_target_service=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -41,6 +46,7 @@ class AdminTeamManageTab(QWidget):
         self.team_service = team_service
         self.operator_getter = operator_getter
         self.settlement_cycle_service = settlement_cycle_service
+        self.weekly_target_service = weekly_target_service
         self.current_team_id: int | None = None
         self.current_team_active = True
         self.teams: list[dict] = []
@@ -56,38 +62,55 @@ class AdminTeamManageTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(8)
 
+        toolbar_card = CardFrame(margins=(12, 8, 12, 8), spacing=0, parent=self)
         top = QHBoxLayout()
-        top.addWidget(QLabel("状态"))
-        self.status_combo = QComboBox()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+        top.addWidget(QLabel("状态", toolbar_card))
+        self.status_combo = QComboBox(toolbar_card)
         self.status_combo.addItems([self.STATUS_ALL, self.STATUS_ACTIVE, self.STATUS_INACTIVE])
         top.addWidget(self.status_combo)
 
-        top.addWidget(QLabel("团队"))
-        self.team_picker = QComboBox()
+        top.addWidget(QLabel("团队", toolbar_card))
+        self.team_picker = QComboBox(toolbar_card)
         top.addWidget(self.team_picker, 1)
 
-        self.new_btn = QPushButton("新建团队")
-        self.reload_btn = QPushButton("刷新")
-        self.archive_delete_btn = QPushButton("归档团队")
-        self.restore_btn = QPushButton("恢复")
+        self.new_btn = QPushButton("新建团队", toolbar_card)
+        self.new_btn.setProperty("buttonRole", "secondary")
+        self.reload_btn = QPushButton("刷新", toolbar_card)
+        self.reload_btn.setProperty("buttonRole", "secondary")
+        self.archive_delete_btn = QPushButton("归档团队", toolbar_card)
+        self.archive_delete_btn.setProperty("buttonRole", "danger")
+        self.restore_btn = QPushButton("恢复", toolbar_card)
+        self.restore_btn.setProperty("buttonRole", "secondary")
         top.addWidget(self.new_btn)
         top.addWidget(self.reload_btn)
         top.addWidget(self.archive_delete_btn)
         top.addWidget(self.restore_btn)
-        root.addLayout(top)
+        toolbar_card.content_layout.addLayout(top)
+        root.addWidget(toolbar_card)
 
-        base_group = QGroupBox("团队基础信息")
-        base_form = QFormLayout(base_group)
-        self.region_edit = QLineEdit()
-        self.team_name_edit = QLineEdit()
-        self.team_manager_edit = QLineEdit()
-        self.base_date = QDateEdit()
-        self.base_date.setCalendarPopup(True)
+        base_group = CardFrame("团队基础信息", margins=(12, 10, 12, 10), spacing=6, show_divider=True, parent=self)
+        base_form = QFormLayout()
+        base_form.setContentsMargins(0, 2, 0, 0)
+        base_form.setHorizontalSpacing(14)
+        base_form.setVerticalSpacing(6)
+        self.region_edit = QLineEdit(base_group)
+        self.team_name_edit = QLineEdit(base_group)
+        self.team_manager_edit = QLineEdit(base_group)
+        self.base_date = configure_date_edit(QDateEdit(base_group))
         self.base_date.setDate(QDate.currentDate())
-        self.cycle_code_label = QLabel("-")
-        self.current_state_label = QLabel("-")
-        self.dependency_label = QLabel("")
+        self.cycle_code_label = QLabel("-", base_group)
+        self.cycle_code_label.setProperty("pillRole", "neutral")
+        self.cycle_code_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.current_state_label = QLabel("-", base_group)
+        self.current_state_label.setProperty("pillRole", "info")
+        self.current_state_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.dependency_label = QLabel("", base_group)
+        self.dependency_label.setObjectName("hintText")
         self.dependency_label.setWordWrap(True)
 
         base_form.addRow("区域", self.region_edit)
@@ -96,26 +119,30 @@ class AdminTeamManageTab(QWidget):
         base_form.addRow("周期基准日期", self.base_date)
         base_form.addRow("结算周期", self.cycle_code_label)
         base_form.addRow("当前状态", self.current_state_label)
-        base_form.addRow("删除检查", self.dependency_label)
+        base_form.addRow("关联数据", self.dependency_label)
+        base_group.content_layout.addLayout(base_form)
         root.addWidget(base_group)
 
-        member_group = QGroupBox("客户经理与结算周期目标")
-        member_layout = QVBoxLayout(member_group)
-        member_actions = QHBoxLayout()
-        self.add_member_btn = QPushButton("新增成员")
-        self.remove_member_btn = QPushButton("删除成员")
-        self.save_btn = QPushButton("保存团队配置")
-        member_actions.addWidget(self.add_member_btn)
-        member_actions.addWidget(self.remove_member_btn)
-        member_actions.addWidget(self.save_btn)
-        member_actions.addStretch()
+        member_group = CardFrame("客户经理与结算周期目标", "由周期目标设置按周自动汇总", margins=(12, 10, 12, 10), spacing=8, parent=self)
+        self.add_member_btn = QPushButton("新增成员", member_group)
+        self.add_member_btn.setProperty("buttonRole", "secondary")
+        self.remove_member_btn = QPushButton("删除成员", member_group)
+        self.remove_member_btn.setProperty("buttonRole", "danger")
+        self.weekly_target_btn = QPushButton("周期目标设置", member_group)
+        self.weekly_target_btn.setProperty("buttonRole", "accent")
+        self.save_btn = QPushButton("保存团队配置", member_group)
+        self.save_btn.setProperty("buttonRole", "primary")
+        member_group.header_actions_layout.addWidget(self.add_member_btn)
+        member_group.header_actions_layout.addWidget(self.remove_member_btn)
+        member_group.header_actions_layout.addWidget(self.weekly_target_btn)
+        member_group.header_actions_layout.addWidget(self.save_btn)
 
-        self.member_table = QTableWidget(0, 2)
-        self.member_table.setHorizontalHeaderLabels(["客户经理", "结算周期目标"])
+        self.member_table = QTableWidget(0, 2, member_group)
+        self.member_table.setHorizontalHeaderLabels(["客户经理", "周期目标（自动汇总）"])
         self.member_table.setAlternatingRowColors(True)
+        self._apply_member_table_columns()
 
-        member_layout.addLayout(member_actions)
-        member_layout.addWidget(self.member_table)
+        member_group.content_layout.addWidget(self.member_table, 1)
         root.addWidget(member_group, 1)
 
         self.status_combo.currentTextChanged.connect(self.reload_teams)
@@ -126,8 +153,16 @@ class AdminTeamManageTab(QWidget):
         self.restore_btn.clicked.connect(self.on_restore)
         self.add_member_btn.clicked.connect(self.on_add_member)
         self.remove_member_btn.clicked.connect(self.on_remove_member)
+        self.weekly_target_btn.clicked.connect(self.on_open_weekly_targets)
         self.save_btn.clicked.connect(self.on_save)
         self.base_date.dateChanged.connect(self.refresh_cycle_related)
+
+    def _apply_member_table_columns(self) -> None:
+        header = self.member_table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.Interactive)
+        header.resizeSection(1, 190)
 
     def _cycle_code(self) -> str:
         base_date = self.base_date.date().toPython()
@@ -222,36 +257,47 @@ class AdminTeamManageTab(QWidget):
         if not self.current_team_id:
             return
 
-        members = self.team_service.list_members_with_targets(
-            self.current_team_id,
-            cycle_code,
-            self._cycle_rule_key(),
-        )
+        if self.weekly_target_service is not None and self.current_team_active:
+            target_rows = self.weekly_target_service.get_account_manager_cycle_targets(
+                team_id=int(self.current_team_id or 0),
+                settlement_cycle_code=cycle_code,
+                settlement_cycle_rule_key=self._cycle_rule_key(),
+            )
+            members = [
+                {
+                    "account_manager_name": str(row.get("account_manager_name", "")),
+                    "target_amount": float(row.get("repayment_target", 0) or 0),
+                }
+                for row in target_rows
+            ]
+        else:
+            members = self.team_service.list_members_with_targets(
+                self.current_team_id,
+                cycle_code,
+                self._cycle_rule_key(),
+                include_inactive=not self.current_team_active,
+            )
         self.member_table.setRowCount(len(members))
         for row_idx, row in enumerate(members):
-            self.member_table.setItem(row_idx, 0, QTableWidgetItem(str(row.get("account_manager_name", ""))))
-            self.member_table.setItem(row_idx, 1, QTableWidgetItem(f"{float(row.get('target_amount', 0) or 0):.2f}"))
-        self.member_table.resizeColumnsToContents()
+            name_item = QTableWidgetItem(str(row.get("account_manager_name", "")))
+            name_item.setTextAlignment(Qt.AlignCenter)
+            self.member_table.setItem(row_idx, 0, name_item)
+            self.member_table.setItem(row_idx, 1, create_readonly_target_item(float(row.get("target_amount", 0) or 0)))
+        self._apply_member_table_columns()
 
     def _collect_members(self) -> list[dict]:
         members: list[dict] = []
         seen_names: set[str] = set()
         for row in range(self.member_table.rowCount()):
             name_item = self.member_table.item(row, 0)
-            target_item = self.member_table.item(row, 1)
             name = (name_item.text() if name_item else "").strip()
-            target = (target_item.text() if target_item else "0").strip()
             if not name:
                 continue
             name_key = name.casefold()
             if name_key in seen_names:
                 raise ValueError(f"第{row + 1}行客户经理重复：{name}")
             seen_names.add(name_key)
-
-            ok, amount, err = validate_non_negative_decimal_input(target)
-            if not ok:
-                raise ValueError(f"第{row + 1}行目标值无效：{err}")
-            members.append({"account_manager_name": name, "target_amount": amount})
+            members.append({"account_manager_name": name})
         return members
 
     def _refresh_delete_hint(self) -> None:
@@ -280,13 +326,39 @@ class AdminTeamManageTab(QWidget):
     def on_add_member(self) -> None:
         row = self.member_table.rowCount()
         self.member_table.insertRow(row)
-        self.member_table.setItem(row, 0, QTableWidgetItem(""))
-        self.member_table.setItem(row, 1, QTableWidgetItem("0"))
+        name_item = QTableWidgetItem("")
+        name_item.setTextAlignment(Qt.AlignCenter)
+        self.member_table.setItem(row, 0, name_item)
+        self.member_table.setItem(row, 1, create_readonly_target_item(0.0))
 
     def on_remove_member(self) -> None:
         row = self.member_table.currentRow()
         if row >= 0:
             self.member_table.removeRow(row)
+
+    def on_open_weekly_targets(self) -> None:
+        if self.weekly_target_service is None:
+            QMessageBox.warning(self, "提示", "当前未配置周期目标设置服务")
+            return
+        team_id = int(self.current_team_id or 0)
+        if team_id <= 0:
+            QMessageBox.warning(self, "提示", "请先选择并保存团队")
+            return
+        if not self.current_team_active:
+            QMessageBox.warning(self, "提示", "已归档团队请先恢复启用后再设置周期目标")
+            return
+        dialog = WeeklyTargetDialog(
+            weekly_target_service=self.weekly_target_service,
+            team_id=team_id,
+            settlement_cycle_code=self._cycle_code(),
+            settlement_cycle_rule_key=self._cycle_rule_key(),
+            parent=self,
+        )
+        dialog.targets_saved.connect(self.refresh_cycle_related)
+        dialog_exec(dialog)
+        if dialog.was_saved:
+            self.refresh_cycle_related()
+            self.targets_saved.emit()
 
     def on_save(self) -> None:
         try:
@@ -308,6 +380,7 @@ class AdminTeamManageTab(QWidget):
             members=members,
             operator=self._operator(),
             settlement_cycle_rule_key=self._cycle_rule_key(),
+            sync_cycle_targets=False,
         )
         if not ok:
             QMessageBox.warning(self, "保存失败", msg)

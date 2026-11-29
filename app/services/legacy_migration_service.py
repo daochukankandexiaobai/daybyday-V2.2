@@ -36,6 +36,8 @@ class LegacyMigrationService:
         "debt_case_submit_count_daily": ("debt_case_submit_count_daily",),
         "debt_case_repayment_count_daily": ("debt_case_repayment_count_daily",),
         "large_order_repayment_count_daily": ("large_order_repayment_count_daily",),
+        "four_star_customer_count_daily": ("four_star_customer_count_daily",),
+        "five_star_customer_count_daily": ("five_star_customer_count_daily",),
     }
 
     _AMOUNT_ALIAS = {
@@ -817,6 +819,8 @@ class LegacyMigrationService:
                     "debt_case_repayment_amount_daily",
                     "large_order_repayment_count_daily",
                     "large_order_repayment_amount_daily",
+                    "four_star_customer_count_daily",
+                    "five_star_customer_count_daily",
                     "remark",
                     "version",
                     "created_at",

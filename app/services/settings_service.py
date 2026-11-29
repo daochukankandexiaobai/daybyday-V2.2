@@ -13,13 +13,9 @@ class SettingsService:
     def set(self, key: str, value: str) -> None:
         self.settings_repo.set(key, value)
 
-    def get_all(self) -> dict[str, str]:
-        return self.settings_repo.all_settings()
-
-    def save_basic_settings(self, company_name: str, default_export_dir: str, app_version: str) -> None:
+    def save_basic_settings(self, company_name: str, default_export_dir: str) -> None:
         self.set("company_name", company_name)
         self.set("default_export_dir", default_export_dir)
-        self.set("app_version", app_version)
 
     def get_view_scale_mode(self) -> str:
         mode = self.get("view_scale_mode", "auto").strip().lower()
@@ -44,9 +40,6 @@ class SettingsService:
     def set_view_scale_factor(self, factor: float) -> None:
         self.set("view_scale_factor", f"{max(0.5, min(1.8, float(factor))):.2f}")
 
-    def get_template_version(self) -> str:
-        return self.get("template_version", "")
-
     def set_template_version(self, template_version: str) -> None:
         self.set("template_version", template_version)
         self.set("current_template_version", template_version)
@@ -59,6 +52,12 @@ class SettingsService:
 
     def get_schema_version(self) -> str:
         return self.get("schema_version", "")
+
+    def is_ui_animations_enabled(self) -> bool:
+        return self.get("ui_animations_enabled", "1") == "1"
+
+    def set_ui_animations_enabled(self, enabled: bool) -> None:
+        self.set("ui_animations_enabled", "1" if enabled else "0")
 
     def get_business_rules_version(self) -> str:
         return self.get("business_rules_version", "")

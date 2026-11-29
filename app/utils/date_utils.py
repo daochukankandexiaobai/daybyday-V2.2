@@ -49,22 +49,9 @@ def parse_date(value: str) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()
 
 
-def parse_datetime(value: str) -> datetime:
-    try:
-        return datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        return datetime.min
-
-
 def week_range(target: date) -> tuple[date, date]:
     start = target - timedelta(days=target.weekday())
     return start, start + timedelta(days=6)
-
-
-def month_range(target: date) -> tuple[date, date]:
-    start = target.replace(day=1)
-    next_year, next_month = _shift_month(start.year, start.month, 1)
-    return start, date(next_year, next_month, 1) - timedelta(days=1)
 
 
 def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
@@ -137,6 +124,8 @@ def settlement_cycle_rule_label(
         return "自然月：每月1日至月底"
     if normalized.mode == CYCLE_MODE_LEGACY_29:
         return "兼容规则：每月29日至次月28日"
+    if normalized.start_day == 1:
+        return "自定义：每月1日至月底"
     return "自定义：每月{}日至次月{}日".format(normalized.start_day, normalized.start_day - 1)
 
 
@@ -204,13 +193,6 @@ def settlement_cycle_for_date(
     )
 
 
-def settlement_cycle_code_from_start(
-    cycle_start: date,
-    rule: Optional[Union[SettlementCycleRule, Mapping[str, object]]] = None,
-) -> str:
-    return settlement_cycle_for_date(cycle_start, rule).code
-
-
 def settlement_cycle_from_code(
     code: str,
     rule: Optional[Union[SettlementCycleRule, Mapping[str, object]]] = None,
@@ -220,7 +202,9 @@ def settlement_cycle_from_code(
         raise ValueError("invalid settlement cycle code: {}".format(code))
     normalized = normalize_settlement_cycle_rule(rule)
     end_year, end_month = parsed
-    if normalized.mode == CYCLE_MODE_CALENDAR_MONTH:
+    if normalized.mode == CYCLE_MODE_CALENDAR_MONTH or (
+        normalized.mode == CYCLE_MODE_FIXED_START_DAY and normalized.start_day == 1
+    ):
         return settlement_cycle_for_date(date(end_year, end_month, 1), normalized)
     start_year, start_month = _shift_month(end_year, end_month, -1)
     if normalized.mode == CYCLE_MODE_FIXED_START_DAY:

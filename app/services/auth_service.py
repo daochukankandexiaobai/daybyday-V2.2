@@ -16,7 +16,8 @@ class AuthService:
         return verify_password(password, user["salt"], user["password_hash"])
 
     def change_password(self, username: str, old_password: str, new_password: str) -> tuple[bool, str]:
-        user = self.admin_repo.get_by_username(username.strip())
+        clean_username = username.strip()
+        user = self.admin_repo.get_by_username(clean_username)
         if user is None:
             return False, "用户不存在"
         if not verify_password(old_password, user["salt"], user["password_hash"]):
@@ -26,5 +27,5 @@ class AuthService:
 
         salt = generate_salt()
         pwd_hash = hash_password(new_password, salt)
-        self.admin_repo.update_password(username, pwd_hash, salt, now_iso())
+        self.admin_repo.update_password(clean_username, pwd_hash, salt, now_iso())
         return True, "密码修改成功"

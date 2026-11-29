@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
 from typing import Any, Dict
 
 from app.fields.field_config_repository import FieldConfigRepository
@@ -10,10 +9,7 @@ from app.fields.registry import (
     build_default_page_visibility_rows,
     build_default_view_template_rows,
 )
-
-
-def _now_str() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+from app.utils.date_utils import now_iso
 
 
 class FieldConfigService:
@@ -21,7 +17,7 @@ class FieldConfigService:
         self.repository = repository
 
     def bootstrap_defaults(self) -> Dict[str, Any]:
-        now = _now_str()
+        now = now_iso()
         inserted_fields = self.repository.upsert_default_field_definitions(
             build_default_field_rows(),
             now,
@@ -53,7 +49,7 @@ def bootstrap_default_field_config(conn: sqlite3.Connection) -> Dict[str, Any]:
 def repair_missing_system_formula_ids(conn: sqlite3.Connection) -> int:
     """Restore only blank built-in formula ids without overwriting admin settings."""
     repaired = 0
-    now = _now_str()
+    now = now_iso()
     for row in build_default_field_rows():
         formula_id = str(row.get("formula_id", "") or "").strip()
         if not formula_id:

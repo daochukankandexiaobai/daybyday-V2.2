@@ -2,13 +2,16 @@
 
 from pathlib import Path
 
-from app.utils.qt_compat import QDate
+from app.ui.primitives import CardFrame, InputGroup, ToggleGroup
+from app.ui.ui_helpers import configure_date_edit
+from app.ui.widgets.busy_feedback import run_with_busy_button
+from app.ui.widgets.toast import show_export_toast
 from app.utils.qt_compat import (
     QComboBox,
+    QDate,
     QDateEdit,
     QFileDialog,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -29,81 +32,91 @@ class ExportTab(QWidget):
         self.reload_teams()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(10)
 
-        group = QGroupBox("JSON 导出")
-        grid = QGridLayout(group)
-        grid.setContentsMargins(10, 10, 10, 10)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
+        wrapper = QWidget(self)
+        wrapper.setMaximumWidth(860)
+        root = QVBoxLayout(wrapper)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
 
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["某日", "周报", "月报", "自定义"])
+        group = CardFrame(
+            "JSON 数据包导出",
+            "导出单团队、单时间范围的标准化 JSON 数据包，文件名自动包含结算周期与日期范围。",
+            margins=(16, 14, 16, 14),
+            spacing=10,
+            show_divider=True,
+            parent=wrapper,
+        )
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(12)
 
-        self.team_combo = QComboBox()
+        self.mode_combo = ToggleGroup(["某日", "周报", "月报", "自定义"], group)
+        self.team_combo = QComboBox(group)
 
-        self.base_date = QDateEdit()
-        self.base_date.setCalendarPopup(True)
+        self.base_date = configure_date_edit(QDateEdit(group))
         self.base_date.setDate(QDate.currentDate())
 
-        self.custom_start = QDateEdit()
-        self.custom_start.setCalendarPopup(True)
+        self.custom_start = configure_date_edit(QDateEdit(group))
         self.custom_start.setDate(QDate.currentDate())
 
-        self.custom_end = QDateEdit()
-        self.custom_end.setCalendarPopup(True)
+        self.custom_end = configure_date_edit(QDateEdit(group))
         self.custom_end.setDate(QDate.currentDate())
 
-        self.output_dir = QLineEdit()
-        default_dir = self.settings_service.get("default_export_dir", "") or str((Path.cwd() / "exports").resolve())
+        self.output_dir = QLineEdit(group)
+        from app.utils.paths import app_data_dir
+
+        default_dir = self.settings_service.get("default_export_dir", "").strip() or str(app_data_dir("exports").resolve())
         self.output_dir.setText(default_dir)
 
-        browse_row = QHBoxLayout()
-        browse_row.setContentsMargins(0, 0, 0, 0)
-        browse_row.setSpacing(6)
-        self.browse_btn = QPushButton("选择目录")
-        self.browse_btn.setProperty("buttonRole", "secondary")
-        browse_row.addWidget(self.output_dir)
-        browse_row.addWidget(self.browse_btn)
+        self.output_dir_group = InputGroup(self.output_dir, parent=group)
+        self.browse_btn = self.output_dir_group.add_addon_button("浏览…", tooltip="选择导出目录")
 
-        btns = QHBoxLayout()
-        btns.setContentsMargins(0, 0, 0, 0)
-        btns.setSpacing(6)
-        self.export_btn = QPushButton("导出")
+        self.export_btn = QPushButton("导出 JSON", group)
         self.export_btn.setProperty("buttonRole", "primary")
-        self.reset_btn = QPushButton("重置")
+        self.reset_btn = QPushButton("重置", group)
         self.reset_btn.setProperty("buttonRole", "secondary")
-        btns.addWidget(self.export_btn)
-        btns.addWidget(self.reset_btn)
-        btns.addStretch()
 
-        grid.addWidget(QLabel("导出模式"), 0, 0)
-        grid.addWidget(self.mode_combo, 0, 1)
-        grid.addWidget(QLabel("自定义开始"), 0, 2)
-        grid.addWidget(self.custom_start, 0, 3)
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.addWidget(self.mode_combo)
+        mode_row.addStretch(1)
 
-        grid.addWidget(QLabel("团队"), 1, 0)
-        grid.addWidget(self.team_combo, 1, 1)
-        grid.addWidget(QLabel("自定义结束"), 1, 2)
-        grid.addWidget(self.custom_end, 1, 3)
+        grid.addWidget(QLabel("导出模式", group), 0, 0)
+        grid.addLayout(mode_row, 0, 1, 1, 3)
 
-        grid.addWidget(QLabel("基准日期"), 2, 0)
+        grid.addWidget(QLabel("团队", group), 1, 0)
+        grid.addWidget(self.team_combo, 1, 1, 1, 3)
+
+        self.base_date_label = QLabel("基准日期", group)
+        grid.addWidget(self.base_date_label, 2, 0)
         grid.addWidget(self.base_date, 2, 1)
-        grid.addWidget(QLabel("导出目录"), 2, 2)
-        grid.addLayout(browse_row, 2, 3)
 
-        hint = QLabel("导出为单团队、单时间范围 JSON 数据包，文件名自动包含结算周期与日期范围。")
-        hint.setObjectName("hintText")
-        hint.setWordWrap(True)
-        grid.addWidget(hint, 3, 0, 1, 4)
-        grid.addLayout(btns, 4, 0, 1, 4)
+        self.custom_start_label = QLabel("开始日期", group)
+        self.custom_end_label = QLabel("结束日期", group)
+        grid.addWidget(self.custom_start_label, 2, 0)
+        grid.addWidget(self.custom_start, 2, 1)
+        grid.addWidget(self.custom_end_label, 2, 2)
+        grid.addWidget(self.custom_end, 2, 3)
+
+        grid.addWidget(QLabel("导出目录", group), 3, 0)
+        grid.addWidget(self.output_dir_group, 3, 1, 1, 3)
         grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 2)
+        grid.setColumnStretch(3, 1)
+
+        group.content_layout.addLayout(grid)
+        group.footer_layout.addWidget(self.export_btn)
+        group.footer_layout.addWidget(self.reset_btn)
+        group.footer_layout.addStretch(1)
 
         root.addWidget(group)
-        root.addStretch()
+        root.addStretch(1)
+        outer.addWidget(wrapper)
+        outer.addStretch(1)
 
         self.mode_combo.currentTextChanged.connect(self.on_mode_changed)
         self.browse_btn.clicked.connect(self.on_browse)
@@ -133,8 +146,11 @@ class ExportTab(QWidget):
 
     def on_mode_changed(self, mode: str) -> None:
         is_custom = mode == "自定义"
-        self.custom_start.setEnabled(is_custom)
-        self.custom_end.setEnabled(is_custom)
+        for widget in (self.custom_start_label, self.custom_start, self.custom_end_label, self.custom_end):
+            widget.setVisible(is_custom)
+        self.base_date_label.setText("锚点日期" if mode in {"周报", "月报"} else "基准日期")
+        self.base_date_label.setVisible(not is_custom)
+        self.base_date.setVisible(not is_custom)
 
     def on_browse(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择导出目录", self.output_dir.text().strip() or str(Path.cwd()))
@@ -157,17 +173,16 @@ class ExportTab(QWidget):
                 QMessageBox.warning(self, "提示", "开始日期不能晚于结束日期")
                 return
 
-        ok, message, path = self.export_service.export_json(
-            mode=mode,
-            team_id=team_id,
-            base_date=self.base_date.date().toString("yyyy-MM-dd"),
-            custom_start=custom_start,
-            custom_end=custom_end,
-            output_dir=self.output_dir.text().strip(),
+        ok, message, path = run_with_busy_button(
+            self.export_btn, "导出中…", lambda: self.export_service.export_json(
+                mode=mode, team_id=team_id, base_date=self.base_date.date().toString("yyyy-MM-dd"),
+                custom_start=custom_start, custom_end=custom_end, output_dir=self.output_dir.text().strip(),
+            ), self,
         )
         if ok:
             self.settings_service.set("default_export_dir", self.output_dir.text().strip())
-            QMessageBox.information(self, "导出成功", f"{message}\n{path}")
+            target = Path(path)
+            show_export_toast(self, f"{message} · {target.name}", target.resolve().parent)
         else:
             QMessageBox.warning(self, "导出失败", message)
 
@@ -176,3 +191,7 @@ class ExportTab(QWidget):
         self.base_date.setDate(QDate.currentDate())
         self.custom_start.setDate(QDate.currentDate())
         self.custom_end.setDate(QDate.currentDate())
+
+    def apply_view_scale(self, factor: float) -> None:
+        for edit in (self.base_date, self.custom_start, self.custom_end):
+            configure_date_edit(edit, factor)

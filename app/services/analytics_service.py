@@ -57,8 +57,6 @@ class AnalyticsService:
     denominators first, then calculate the formula.
     """
 
-    TREND_CHART_KEY = ANALYSIS_TYPE_TREND
-
     def __init__(self, record_service) -> None:
         self.record_service = record_service
         self.db_manager = getattr(getattr(record_service, "record_repo", None), "db", None)
@@ -72,13 +70,6 @@ class AnalyticsService:
         if not team_ids:
             return []
         return sorted({int(item) for item in team_ids if int(item) > 0})
-
-    def trend_metric_keys(self) -> Tuple[str, ...]:
-        return tuple(
-            str(row.get("field_key", ""))
-            for row in self.analysis_config_service.get_fields_for_analysis_type(ANALYSIS_TYPE_TREND)
-            if str(row.get("field_key", "")).strip()
-        )
 
     def get_analysis_metric_options(self, analysis_type: str) -> List[Tuple[str, str]]:
         return self.analysis_config_service.get_metric_options(analysis_type)

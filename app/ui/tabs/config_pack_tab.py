@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Dict
 
@@ -9,6 +10,9 @@ from app.fields.config_pack_service import (
     IMPORT_MODE_MERGE_UPDATE,
     IMPORT_MODE_REPLACE,
 )
+from app.ui.theme import SEMANTIC_DANGER_BG, SEMANTIC_DANGER_FG, SEMANTIC_WARNING_BG, SEMANTIC_WARNING_FG
+from app.ui.widgets.busy_feedback import run_with_busy_button
+from app.ui.widgets.toast import show_export_toast, show_window_toast
 from app.utils.qt_compat import (
     QButtonGroup,
     QFileDialog,
@@ -104,21 +108,22 @@ class ConfigPackTab(QWidget):
     def _build_operation_group(self) -> QGroupBox:
         group = QGroupBox("配置包操作")
         grid = QGridLayout(group)
-        buttons = [
-            ("导出当前配置包", self.on_export_pack),
-            ("预览配置包", self.on_preview_pack),
-            ("导入配置包", self.on_import_pack),
-            ("恢复上次导入前配置", self.on_restore_backup),
-            ("恢复系统默认配置", self.on_restore_default),
-            ("运行配置健康检查", self.on_health_check),
-        ]
-        for index, (text, handler) in enumerate(buttons):
-            button = QPushButton(text)
+        self.export_btn = QPushButton("导出当前配置包")
+        self.preview_btn = QPushButton("预览配置包")
+        self.import_btn = QPushButton("导入配置包")
+        self.restore_btn = QPushButton("恢复上次导入前配置")
+        self.default_btn = QPushButton("恢复系统默认配置")
+        self.health_btn = QPushButton("运行配置健康检查")
+        for index, (button, role, handler) in enumerate((
+            (self.export_btn, "secondary", self.on_export_pack),
+            (self.preview_btn, "secondary", self.on_preview_pack),
+            (self.import_btn, "primary", self.on_import_pack),
+            (self.restore_btn, "danger", self.on_restore_backup),
+            (self.default_btn, "danger", self.on_restore_default),
+            (self.health_btn, "secondary", self.on_health_check),
+        )):
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            if "恢复系统默认" in text:
-                button.setProperty("buttonRole", "danger")
-            elif "导入" in text or "恢复" in text:
-                button.setProperty("buttonRole", "secondary")
+            button.setProperty("buttonRole", role)
             button.clicked.connect(handler)
             grid.addWidget(button, index // 3, index % 3)
         return group
@@ -167,39 +172,43 @@ class ConfigPackTab(QWidget):
         )
         if not file_path:
             return
-        ok, message = self.config_pack_service.export_config_pack(
-            file_path,
-            {
-                "pack_id": str(pack_id).strip(),
-                "pack_version": datetime.now().strftime("%Y.%m.%d"),
-                "created_by": str(created_by).strip(),
-                "description": str(description),
-            },
+        metadata = {
+            "pack_id": str(pack_id).strip(),
+            "pack_version": datetime.now().strftime("%Y.%m.%d"),
+            "created_by": str(created_by).strip(),
+            "description": str(description),
+        }
+        ok, message = run_with_busy_button(
+            self.export_btn, "导出中…", lambda: self.config_pack_service.export_config_pack(file_path, metadata), self,
         )
         if not ok:
             QMessageBox.warning(self, "导出失败", message)
             self.report_edit.setPlainText(message)
             return
-        QMessageBox.information(self, "导出成功", "配置包已导出：\n{}".format(message))
+        show_export_toast(self, "配置包已导出：{}".format(Path(file_path).name), Path(file_path).parent)
         self.report_edit.setPlainText("配置包已导出：\n{}".format(message))
+
+    def _preview_file(self, file_path: str):
+        pack = self.config_pack_service.load_config_pack(file_path)
+        preview = self.config_pack_service.preview_config_pack(pack, operator=self._operator())
+        self.report_edit.setPlainText(self.config_pack_service.format_preview_report(preview))
+        return pack, preview
 
     def on_preview_pack(self) -> None:
         file_path = self._select_json_file("预览配置包")
         if not file_path:
             return
-        pack = self.config_pack_service.load_config_pack(file_path)
-        preview = self.config_pack_service.preview_config_pack(pack, operator=self._operator())
-        self.report_edit.setPlainText(self.config_pack_service.format_preview_report(preview))
+        _, preview = run_with_busy_button(self.preview_btn, "预览中…", lambda: self._preview_file(file_path), self)
         if preview.errors:
             QMessageBox.warning(self, "预览发现错误", "配置包存在错误，不能导入。")
+        else:
+            show_window_toast(self, "配置包预览完成，请查看结果报告。", "warning" if preview.warnings else "success")
 
     def on_import_pack(self) -> None:
         file_path = self._select_json_file("导入配置包")
         if not file_path:
             return
-        pack = self.config_pack_service.load_config_pack(file_path)
-        preview = self.config_pack_service.preview_config_pack(pack, operator=self._operator())
-        self.report_edit.setPlainText(self.config_pack_service.format_preview_report(preview))
+        pack, preview = run_with_busy_button(self.import_btn, "校验中…", lambda: self._preview_file(file_path), self)
         if preview.errors:
             QMessageBox.warning(self, "导入失败", "配置包校验失败，不能导入。")
             return
@@ -218,18 +227,17 @@ class ConfigPackTab(QWidget):
                 "完全替换字段配置会按配置包重置字段显示顺序、页面模板和导出模板，但不会删除历史日报数据。是否继续？",
             ) != QMessageBox.Yes:
                 return
-        result = self.config_pack_service.import_config_pack(
-            pack,
-            mode=mode,
-            operator=self._operator(),
-            source_file=file_path,
+        result = run_with_busy_button(
+            self.import_btn, "导入中…", lambda: self.config_pack_service.import_config_pack(
+                pack, mode=mode, operator=self._operator(), source_file=file_path,
+            ), self,
         )
         self.report_edit.setPlainText(self.config_pack_service.format_import_report(result))
         self.reload_state()
         if not result.success:
             QMessageBox.warning(self, "导入失败", result.message)
             return
-        QMessageBox.information(self, "导入完成", result.message)
+        show_window_toast(self, result.message, "success")
         self.config_changed.emit()
 
     def on_restore_backup(self) -> None:
@@ -243,13 +251,16 @@ class ConfigPackTab(QWidget):
             "将恢复最近一次导入前配置：\n{}\n\n不会删除历史日报数据。是否继续？".format(path),
         ) != QMessageBox.Yes:
             return
-        ok, message = self.config_pack_service.restore_config_from_backup(path, operator=self._operator())
+        ok, message = run_with_busy_button(
+            self.restore_btn, "恢复中…",
+            lambda: self.config_pack_service.restore_config_from_backup(path, operator=self._operator()), self,
+        )
         self.report_edit.setPlainText(message)
         self.reload_state()
         if not ok:
             QMessageBox.warning(self, "恢复失败", message)
             return
-        QMessageBox.information(self, "恢复完成", message)
+        show_window_toast(self, message, "success")
         self.config_changed.emit()
 
     def on_restore_default(self) -> None:
@@ -259,17 +270,21 @@ class ConfigPackTab(QWidget):
             "恢复默认配置会覆盖当前字段显示顺序、页面模板和导出模板，但不会删除历史日报数据。是否继续？",
         ) != QMessageBox.Yes:
             return
-        ok, message = self.config_pack_service.restore_default_config(operator=self._operator())
+        ok, message = run_with_busy_button(
+            self.default_btn, "恢复中…", lambda: self.config_pack_service.restore_default_config(operator=self._operator()), self,
+        )
         self.report_edit.setPlainText(message)
         self.reload_state()
         if not ok:
             QMessageBox.warning(self, "恢复失败", message)
             return
-        QMessageBox.information(self, "恢复完成", message)
+        show_window_toast(self, message, "success")
         self.config_changed.emit()
 
     def on_health_check(self) -> None:
-        result = self.config_pack_service.run_health_check(operator=self._operator())
+        result = run_with_busy_button(
+            self.health_btn, "检查中…", lambda: self.config_pack_service.run_health_check(operator=self._operator()), self,
+        )
         summary = result.get("summary", {})
         lines = [
             "配置健康检查",
@@ -278,10 +293,20 @@ class ConfigPackTab(QWidget):
             "警告: {}".format(summary.get("warning_count", 0)),
             "",
         ]
+        lines = [escape(line) for line in lines]
+        colors = {"error": (SEMANTIC_DANGER_BG, SEMANTIC_DANGER_FG), "warning": (SEMANTIC_WARNING_BG, SEMANTIC_WARNING_FG)}
         for item in result.get("items", []):
-            lines.append("[{level}] {title}: {detail}".format(**item))
-        self.report_edit.setPlainText("\n".join(lines))
+            level = str(item.get("level", ""))
+            label = {"error": "错误", "warning": "警告", "ok": "正常"}.get(level, level)
+            line = escape("[{}] {}：{}".format(label, item.get("title", ""), item.get("detail", "")))
+            if level in colors:
+                bg, fg = colors[level]
+                line = f'<span style="background-color:{bg}; color:{fg}">{line}</span>'
+            lines.append(line)
+        self.report_edit.setHtml("<br>".join(lines))
         self.reload_state()
+        severity = "error" if summary.get("error_count") else "warning" if summary.get("warning_count") else "success"
+        show_window_toast(self, "配置检查完成：{}".format(summary.get("status_label", "请查看报告")), severity)
 
     def _selected_mode(self) -> str:
         button = self.mode_group.checkedButton()

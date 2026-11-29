@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from app.utils.date_utils import parse_date
@@ -10,6 +10,7 @@ from app.utils.validators import safe_int
 class StarCustomerAlertService:
     FOUR_STAR_FIELD = "four_star_customer_count_daily"
     FIVE_STAR_FIELD = "five_star_customer_count_daily"
+    WORKDAY_RULE = "skip_weekends_holidays_and_before_first_record"
 
     def __init__(self, record_repo, account_manager_repo=None, team_repo=None) -> None:
         self.record_repo = record_repo
@@ -59,6 +60,40 @@ class StarCustomerAlertService:
             "has_record": has_record,
         }
 
+    def _get_effective_workdays_for_manager(
+        self,
+        team_id: int,
+        account_manager_id: int,
+        end_date: str,
+        count: int = 3,
+    ) -> list[str]:
+        remaining = max(1, int(count or 1))
+        end_obj = parse_date(str(end_date or "").strip())
+
+        first_date_getter = getattr(self.record_repo, "get_manager_first_record_date", None)
+        team_dates_getter = getattr(self.record_repo, "list_team_recorded_dates", None)
+        if not callable(first_date_getter) or not callable(team_dates_getter):
+            return self.get_previous_workdays(end_date, remaining)
+
+        first_record_date = str(first_date_getter(int(team_id or 0), int(account_manager_id or 0)) or "").strip()
+        if not first_record_date:
+            return []
+        first_obj = parse_date(first_record_date)
+        if first_obj > end_obj:
+            return []
+
+        window_start = max(first_obj, end_obj - timedelta(days=max(90, remaining * 10)))
+        team_dates = team_dates_getter(int(team_id or 0), window_start.isoformat(), end_obj.isoformat())
+
+        result: list[str] = []
+        current = end_obj
+        while current >= window_start and len(result) < remaining:
+            iso = current.isoformat()
+            if self.is_workday(current) and iso in team_dates:
+                result.append(iso)
+            current = current - timedelta(days=1)
+        return result
+
     def get_star_alert_status_for_date(
         self,
         team_id: int,
@@ -67,7 +102,14 @@ class StarCustomerAlertService:
         threshold: int = 2,
         streak_days: int = 3,
     ) -> dict[str, Any]:
-        checked_dates = self.get_previous_workdays(record_date, streak_days)
+        normalized_threshold = int(threshold or 0)
+        normalized_streak_days = max(1, int(streak_days or 1))
+        checked_dates = self._get_effective_workdays_for_manager(
+            team_id=team_id,
+            account_manager_id=account_manager_id,
+            end_date=record_date,
+            count=normalized_streak_days,
+        )
         values = self.get_star_values_for_workdays(
             team_id=team_id,
             account_manager_id=account_manager_id,
@@ -75,8 +117,6 @@ class StarCustomerAlertService:
         )
         four_values = list(values.get("four_star_values", []))
         five_values = list(values.get("five_star_values", []))
-        normalized_threshold = int(threshold or 0)
-        normalized_streak_days = int(streak_days or 0)
 
         return {
             "team_id": int(team_id or 0),
@@ -86,7 +126,7 @@ class StarCustomerAlertService:
             "recent_dates": checked_dates,
             "threshold": normalized_threshold,
             "streak_days": normalized_streak_days,
-            "workday_rule": "skip_weekends_missing_workdays_as_zero",
+            "workday_rule": self.WORKDAY_RULE,
             "has_record": values.get("has_record", []),
             "four_star_values": four_values,
             "five_star_values": five_values,
@@ -103,9 +143,14 @@ class StarCustomerAlertService:
         threshold: int = 2,
         streak_days: int = 3,
     ) -> dict[str, Any]:
-        scan_dates = self._workdays_between(start_date, end_date)
+        start_obj = parse_date(str(start_date or "").strip())
+        end_obj = parse_date(str(end_date or "").strip())
+        today = date.today()
+        effective_end = min(end_obj, today).isoformat() if start_obj <= today < end_obj else end_obj.isoformat()
+
+        scan_dates = self._workdays_between(start_obj.isoformat(), effective_end)
         if not scan_dates:
-            scan_dates = [str(end_date or "").strip()]
+            scan_dates = [effective_end]
 
         daily_statuses: list[dict[str, Any]] = []
         four_alert_dates: list[str] = []
@@ -130,65 +175,21 @@ class StarCustomerAlertService:
             "account_manager_id": int(account_manager_id or 0),
             "start_date": str(start_date or "").strip(),
             "end_date": str(end_date or "").strip(),
+            "effective_end_date": effective_end,
             "scan_dates": scan_dates,
             "checked_dates": latest_status.get("checked_dates", []),
             "recent_dates": latest_status.get("checked_dates", []),
             "threshold": int(threshold or 0),
             "streak_days": int(streak_days or 0),
-            "workday_rule": "skip_weekends_missing_workdays_as_zero",
+            "workday_rule": self.WORKDAY_RULE,
             "four_star_values": latest_status.get("four_star_values", []),
             "five_star_values": latest_status.get("five_star_values", []),
-            "four_star_alert": bool(four_alert_dates),
-            "five_star_alert": bool(five_alert_dates),
+            "four_star_alert": bool(latest_status.get("four_star_alert", False)),
+            "five_star_alert": bool(latest_status.get("five_star_alert", False)),
             "four_star_alert_dates": four_alert_dates,
             "five_star_alert_dates": five_alert_dates,
             "daily_statuses": daily_statuses,
         }
-
-    def is_four_star_low_streak(
-        self,
-        team_id: int,
-        account_manager_id: int,
-        end_date: str,
-        threshold: int = 2,
-        streak_days: int = 3,
-    ) -> bool:
-        return bool(
-            self.get_star_alert_status_for_date(
-                team_id=team_id,
-                account_manager_id=account_manager_id,
-                record_date=end_date,
-                threshold=threshold,
-                streak_days=streak_days,
-            ).get("four_star_alert")
-        )
-
-    def is_five_star_low_streak(
-        self,
-        team_id: int,
-        account_manager_id: int,
-        end_date: str,
-        threshold: int = 2,
-        streak_days: int = 3,
-    ) -> bool:
-        return bool(
-            self.get_star_alert_status_for_date(
-                team_id=team_id,
-                account_manager_id=account_manager_id,
-                record_date=end_date,
-                threshold=threshold,
-                streak_days=streak_days,
-            ).get("five_star_alert")
-        )
-
-    def get_recent_recorded_dates_for_manager(
-        self,
-        team_id: int,
-        account_manager_id: int,
-        end_date: str,
-        limit: int = 3,
-    ) -> list[str]:
-        return self.get_previous_workdays(end_date, limit)
 
     def get_star_alert_summary_for_range(
         self,
@@ -241,7 +242,7 @@ class StarCustomerAlertService:
             "team_ids": normalized_team_ids,
             "threshold": int(threshold or 0),
             "streak_days": int(streak_days or 0),
-            "workday_rule": "skip_weekends_missing_workdays_as_zero",
+            "workday_rule": self.WORKDAY_RULE,
             "checked_manager_count": checked_manager_count,
             "four_star_alert_count": four_alert_count,
             "five_star_alert_count": five_alert_count,

@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
-def ratio_or_none(numerator: float, denominator: float) -> float | None:
-    if denominator <= 0:
+def ratio_or_none(numerator: Any, denominator: Any) -> float | None:
+    """Return numerator / denominator, using None for invalid or zero denominators."""
+    if isinstance(numerator, bool) or isinstance(denominator, bool):
         return None
-    return numerator / denominator
+    try:
+        num = float(numerator or 0)
+        den = float(denominator or 0)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or not math.isfinite(den):
+        return None
+    if den <= 0:
+        return None
+    return num / den
 
 
 def aggregate_daily_rows(

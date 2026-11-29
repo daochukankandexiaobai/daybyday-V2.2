@@ -1,5 +1,8 @@
 ﻿from __future__ import annotations
 
+from app.ui.ui_helpers import batch_table_update, fit_table_columns
+from app.ui.widgets.busy_feedback import run_with_busy_button
+from app.ui.widgets.toast import show_window_toast
 from app.utils.qt_compat import Signal, Qt, dialog_exec
 from app.utils.qt_compat import (
     QDialog,
@@ -42,6 +45,8 @@ class LegacyMigrationConfirmDialog(QDialog):
         ("debt_case_repayment_amount_daily", "当日债重回款金额", "amount"),
         ("large_order_repayment_count_daily", "当日大单回款笔数", "int"),
         ("large_order_repayment_amount_daily", "当日大单回款金额", "amount"),
+        ("four_star_customer_count_daily", "当日四星客户数", "int"),
+        ("five_star_customer_count_daily", "当日五星客户数", "int"),
         ("remark", "备注", "text"),
     ]
 
@@ -79,6 +84,8 @@ class LegacyMigrationConfirmDialog(QDialog):
         member_actions = QHBoxLayout()
         self.add_member_btn = QPushButton("新增成员行")
         self.remove_member_btn = QPushButton("删除成员行")
+        self.add_member_btn.setProperty("buttonRole", "secondary")
+        self.remove_member_btn.setProperty("buttonRole", "danger")
         member_actions.addWidget(self.add_member_btn)
         member_actions.addWidget(self.remove_member_btn)
         member_actions.addStretch()
@@ -93,6 +100,8 @@ class LegacyMigrationConfirmDialog(QDialog):
         record_actions = QHBoxLayout()
         self.add_record_btn = QPushButton("新增日报行")
         self.remove_record_btn = QPushButton("删除日报行")
+        self.add_record_btn.setProperty("buttonRole", "secondary")
+        self.remove_record_btn.setProperty("buttonRole", "danger")
         record_actions.addWidget(self.add_record_btn)
         record_actions.addWidget(self.remove_record_btn)
         record_actions.addStretch()
@@ -106,6 +115,8 @@ class LegacyMigrationConfirmDialog(QDialog):
         bottom.addStretch()
         self.confirm_btn = QPushButton("确认迁移")
         self.cancel_btn = QPushButton("取消")
+        self.confirm_btn.setProperty("buttonRole", "primary")
+        self.cancel_btn.setProperty("buttonRole", "secondary")
         bottom.addWidget(self.confirm_btn)
         bottom.addWidget(self.cancel_btn)
         root.addLayout(bottom)
@@ -119,7 +130,9 @@ class LegacyMigrationConfirmDialog(QDialog):
 
     @staticmethod
     def _set_item(table: QTableWidget, row: int, col: int, value) -> None:
-        table.setItem(row, col, QTableWidgetItem(str(value if value is not None else "")))
+        item = QTableWidgetItem(str(value if value is not None else ""))
+        item.setTextAlignment(Qt.AlignCenter)
+        table.setItem(row, col, item)
 
     def _fill_from_preview(self) -> None:
         team = self.preview_payload.get("team", {})
@@ -138,20 +151,35 @@ class LegacyMigrationConfirmDialog(QDialog):
         )
 
         members = self.preview_payload.get("members") or []
-        self.member_table.setRowCount(len(members))
-        for i, row in enumerate(members):
-            self._set_item(self.member_table, i, 0, row.get("account_manager_name", ""))
-            self._set_item(self.member_table, i, 1, row.get("settlement_cycle_code", ""))
-            self._set_item(self.member_table, i, 2, row.get("target_amount", 0))
+        with batch_table_update(self.member_table):
+            self.member_table.setRowCount(len(members))
+            for i, row in enumerate(members):
+                self._set_item(self.member_table, i, 0, row.get("account_manager_name", ""))
+                self._set_item(self.member_table, i, 1, row.get("settlement_cycle_code", ""))
+                self._set_item(self.member_table, i, 2, row.get("target_amount", 0))
+
+            fit_table_columns(self.member_table, min_width=92, max_width=240, padding=28)
 
         records = self.preview_payload.get("records") or []
-        self.record_table.setRowCount(len(records))
-        for r_idx, row in enumerate(records):
-            for c_idx, (key, _label, _kind) in enumerate(self.RECORD_COLUMNS):
-                self._set_item(self.record_table, r_idx, c_idx, row.get(key, ""))
+        with batch_table_update(self.record_table):
+            self.record_table.setRowCount(len(records))
+            for r_idx, row in enumerate(records):
+                for c_idx, (key, _label, _kind) in enumerate(self.RECORD_COLUMNS):
+                    self._set_item(self.record_table, r_idx, c_idx, row.get(key, ""))
+                first_item = self.record_table.item(r_idx, 0)
+                if first_item is not None:
+                    first_item.setData(
+                        Qt.UserRole,
+                        {
+                            "original_record_date": str(row.get("record_date", "") or "").strip(),
+                            "settlement_cycle_code": str(row.get("settlement_cycle_code", "") or "").strip(),
+                            "version": row.get("version"),
+                            "created_at": str(row.get("created_at", "") or "").strip(),
+                            "updated_at": str(row.get("updated_at", "") or "").strip(),
+                        },
+                    )
 
-        self.member_table.resizeColumnsToContents()
-        self.record_table.resizeColumnsToContents()
+            fit_table_columns(self.record_table, min_width=88, max_width=240, padding=28)
 
     def on_add_member(self) -> None:
         row = self.member_table.rowCount()
@@ -224,6 +252,20 @@ class LegacyMigrationConfirmDialog(QDialog):
             except Exception:  # noqa: BLE001
                 QMessageBox.warning(self, "提示", f"第 {row + 1} 行日期格式非法：{record_date}")
                 return None
+            first_item = self.record_table.item(row, 0)
+            row_meta = first_item.data(Qt.UserRole) if first_item is not None else None
+            if isinstance(row_meta, dict):
+                if (
+                    row_meta.get("settlement_cycle_code")
+                    and str(row_meta.get("original_record_date", "") or "") == record_date
+                ):
+                    record_row["settlement_cycle_code"] = row_meta["settlement_cycle_code"]
+                if row_meta.get("version") is not None:
+                    record_row["version"] = row_meta["version"]
+                if row_meta.get("created_at"):
+                    record_row["created_at"] = row_meta["created_at"]
+                if row_meta.get("updated_at"):
+                    record_row["updated_at"] = row_meta["updated_at"]
             records.append(record_row)
 
         if not records:
@@ -282,6 +324,8 @@ class LegacyMigrationTab(QWidget):
         actions = QHBoxLayout()
         self.select_btn = QPushButton("选择旧版JSON并预加载")
         self.clear_btn = QPushButton("清空")
+        self.select_btn.setProperty("buttonRole", "primary")
+        self.clear_btn.setProperty("buttonRole", "secondary")
         actions.addWidget(self.select_btn)
         actions.addWidget(self.clear_btn)
         actions.addStretch()
@@ -312,7 +356,9 @@ class LegacyMigrationTab(QWidget):
             return
 
         self.file_label.setText(f"文件：{file_path}")
-        preview = self.legacy_migration_service.preview_legacy_file(file_path)
+        preview = run_with_busy_button(
+            self.select_btn, "预加载中…", lambda: self.legacy_migration_service.preview_legacy_file(file_path), self,
+        )
         if not preview.get("ok"):
             self.result_label.setText(str(preview.get("message", "识别失败")))
             QMessageBox.warning(self, "旧版迁移", str(preview.get("message", "识别失败")))
@@ -324,9 +370,10 @@ class LegacyMigrationTab(QWidget):
             return
 
         confirmed_payload = dialog.confirmed_payload or {}
-        ok, message, stats = self.legacy_migration_service.apply_migration(
-            confirmed_payload,
-            operator=str(self.operator_getter() or "admin"),
+        ok, message, stats = run_with_busy_button(
+            self.select_btn, "迁移中…", lambda: self.legacy_migration_service.apply_migration(
+                confirmed_payload, operator=str(self.operator_getter() or "admin"),
+            ), self,
         )
         if not ok:
             self.result_label.setText(message)
@@ -340,5 +387,5 @@ class LegacyMigrationTab(QWidget):
             f"替换旧记录={stats.get('deleted_count', 0)}，写入新记录={stats.get('inserted_count', 0)}"
         )
         self.result_label.setText(detail)
-        QMessageBox.information(self, "旧版迁移", detail)
+        show_window_toast(self, detail, "success")
         self.migration_finished.emit()

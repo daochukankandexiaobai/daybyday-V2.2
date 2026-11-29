@@ -6,11 +6,10 @@ from app.utils.qt_compat import (
     QDateEdit,
     QDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -19,6 +18,10 @@ from app.utils.qt_compat import (
     QWidget,
 )
 
+from app.ui.primitives import CardFrame
+from app.ui.ui_helpers import batch_table_update, configure_date_edit, fit_table_columns
+from app.ui.widgets.team_popover import TeamPopoverSelector
+from app.ui.widgets.toast import show_window_toast
 from app.utils.validators import (
     validate_non_negative_decimal_input,
     validate_non_negative_int_input,
@@ -38,6 +41,8 @@ class DailyRecordEditDialog(QDialog):
         ("debt_case_submit_count_daily", "当日债重进件数"),
         ("debt_case_repayment_count_daily", "当日债重回款件数"),
         ("large_order_repayment_count_daily", "当日大单回款笔数"),
+        ("four_star_customer_count_daily", "当日四星客户数"),
+        ("five_star_customer_count_daily", "当日五星客户数"),
     ]
     DECIMAL_FIELDS = [
         ("repayment_amount_daily", "当日回款金额"),
@@ -57,8 +62,8 @@ class DailyRecordEditDialog(QDialog):
         root = QVBoxLayout(self)
 
         info = QLabel(
-            f"id={self.record.get('id', '')} | date={self.record.get('record_date', '')} | "
-            f"team={self.record.get('team_name_snapshot', '')} | manager={self.record.get('account_manager_name_snapshot', '')}"
+            f"记录编号 {self.record.get('id', '')}　日期 {self.record.get('record_date', '')}　"
+            f"团队 {self.record.get('team_name_snapshot', '')}　客户经理 {self.record.get('account_manager_name_snapshot', '')}"
         )
         info.setWordWrap(True)
         root.addWidget(info)
@@ -90,26 +95,37 @@ class DailyRecordEditDialog(QDialog):
         actions = QHBoxLayout()
         self.cancel_btn = QPushButton("取消")
         self.save_btn = QPushButton("保存")
+        self.save_btn.setProperty("buttonRole", "primary")
+        self.cancel_btn.setProperty("buttonRole", "secondary")
         actions.addStretch()
         actions.addWidget(self.cancel_btn)
         actions.addWidget(self.save_btn)
         root.addLayout(actions)
 
         self.cancel_btn.clicked.connect(self.reject)
-        self.save_btn.clicked.connect(self.accept)
+        self.save_btn.clicked.connect(self.on_save)
+        self.validated_updates: dict = {}
+
+    def on_save(self) -> None:
+        ok, message, updates = self.collect_updates()
+        if not ok:
+            QMessageBox.warning(self, "校验失败", message)
+            return
+        self.validated_updates = updates
+        self.accept()
 
     def collect_updates(self) -> tuple[bool, str, dict]:
         updates: dict = {"remark": self.remark_edit.text().strip()}
 
-        for key, _ in self.DECIMAL_FIELDS:
+        for key, label in self.DECIMAL_FIELDS:
             ok, value, err = validate_non_negative_decimal_input(self._inputs[key].text().strip())
             if not ok:
-                return False, f"{key} 无效：{err}", {}
+                return False, f"{label}无效：{err}", {}
             updates[key] = value
-        for key, _ in self.INT_FIELDS:
+        for key, label in self.INT_FIELDS:
             ok, value, err = validate_non_negative_int_input(self._inputs[key].text().strip())
             if not ok:
-                return False, f"{key} 无效：{err}", {}
+                return False, f"{label}无效：{err}", {}
             updates[key] = value
 
         if int(updates.get("invalid_visit_count_daily", 0)) > int(updates.get("visit_count_daily", 0)):
@@ -129,7 +145,6 @@ class LocalDataManageTab(QWidget):
         self.admin_data_service = admin_data_service
         self.operator_getter = operator_getter
         self._rows: list[dict] = []
-        self._updating_team_filter = False
         self._build_ui()
         self.reload_team_filters()
         self.on_query()
@@ -143,54 +158,71 @@ class LocalDataManageTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(8)
 
-        filters = QHBoxLayout()
-        filters.addWidget(QLabel("开始日期"))
-        self.start_date = QDateEdit()
-        self.start_date.setCalendarPopup(True)
+        filter_card = CardFrame(margins=(12, 8, 12, 8), spacing=6, parent=self)
+        filters = QGridLayout()
+        filters.setContentsMargins(0, 0, 0, 0)
+        filters.setHorizontalSpacing(10)
+        filters.setVerticalSpacing(8)
+
+        self.start_date = configure_date_edit(QDateEdit(filter_card))
         self.start_date.setDate(QDate.currentDate().addMonths(-1))
-        filters.addWidget(self.start_date)
-
-        filters.addWidget(QLabel("结束日期"))
-        self.end_date = QDateEdit()
-        self.end_date.setCalendarPopup(True)
+        self.end_date = configure_date_edit(QDateEdit(filter_card))
         self.end_date.setDate(QDate.currentDate())
-        filters.addWidget(self.end_date)
+        self.team_selector = TeamPopoverSelector(filter_card)
+        self.team_list = self.team_selector.list_widget
+        self.check_all_btn = self.team_selector.all_btn
+        self.uncheck_all_btn = self.team_selector.clear_btn
 
-        filters.addWidget(QLabel("客户经理"))
-        self.manager_combo = QComboBox()
-        filters.addWidget(self.manager_combo)
-
-        filters.addWidget(QLabel("数据来源"))
-        self.source_combo = QComboBox()
+        self.manager_combo = QComboBox(filter_card)
+        self.manager_combo.setMinimumWidth(118)
+        self.source_combo = QComboBox(filter_card)
         self.source_combo.addItems(self.SOURCE_OPTIONS)
-        filters.addWidget(self.source_combo)
-
-        filters.addWidget(QLabel("来源文件"))
-        self.source_file_edit = QLineEdit()
+        self.source_combo.setMinimumWidth(118)
+        self.source_file_edit = QLineEdit(filter_card)
         self.source_file_edit.setPlaceholderText("包含关键字")
-        filters.addWidget(self.source_file_edit)
 
-        self.query_btn = QPushButton("查询")
-        self.reset_btn = QPushButton("重置")
-        filters.addWidget(self.query_btn)
-        filters.addWidget(self.reset_btn)
-        root.addLayout(filters)
+        self.query_btn = QPushButton("查询", filter_card)
+        self.reset_btn = QPushButton("重置", filter_card)
+        self.query_btn.setProperty("buttonRole", "primary")
+        self.reset_btn.setProperty("buttonRole", "secondary")
 
-        team_row = QHBoxLayout()
-        team_row.addWidget(QLabel("团队（可多选）"))
-        self.team_list = QListWidget()
-        self.team_list.setMaximumHeight(96)
-        team_row.addWidget(self.team_list, 1)
-        self.check_all_btn = QPushButton("全选")
-        self.uncheck_all_btn = QPushButton("清空")
-        team_row.addWidget(self.check_all_btn)
-        team_row.addWidget(self.uncheck_all_btn)
-        root.addLayout(team_row)
+        filters.addWidget(QLabel("开始日期", filter_card), 0, 0)
+        filters.addWidget(self.start_date, 0, 1)
+        filters.addWidget(QLabel("结束日期", filter_card), 0, 2)
+        filters.addWidget(self.end_date, 0, 3)
+        filters.addWidget(QLabel("团队", filter_card), 0, 4)
+        filters.addWidget(self.team_selector, 0, 5)
+        filters.addWidget(QLabel("客户经理", filter_card), 0, 6)
+        filters.addWidget(self.manager_combo, 0, 7)
+
+        filters.addWidget(QLabel("数据来源", filter_card), 1, 0)
+        filters.addWidget(self.source_combo, 1, 1)
+        filters.addWidget(QLabel("来源文件", filter_card), 1, 2)
+        filters.addWidget(self.source_file_edit, 1, 3, 1, 3)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.reset_btn)
+        btn_row.addWidget(self.query_btn)
+        filters.addLayout(btn_row, 1, 6, 1, 2)
+
+        filters.setColumnStretch(3, 1)
+        filters.setColumnStretch(5, 1)
+        filter_card.content_layout.addLayout(filters)
+        root.addWidget(filter_card)
 
         actions = QHBoxLayout()
+        actions.setContentsMargins(2, 0, 2, 0)
+        actions.setSpacing(8)
         self.edit_btn = QPushButton("编辑选中记录")
         self.delete_btn = QPushButton("删除选中记录")
+        self.edit_btn.setProperty("buttonRole", "secondary")
+        self.delete_btn.setProperty("buttonRole", "danger")
         actions.addWidget(self.edit_btn)
         actions.addWidget(self.delete_btn)
         actions.addStretch()
@@ -199,7 +231,7 @@ class LocalDataManageTab(QWidget):
         self.table = QTableWidget(0, 18)
         self.table.setHorizontalHeaderLabels(
             [
-                "ID",
+                "记录编号",
                 "日期",
                 "区域",
                 "团队",
@@ -222,51 +254,54 @@ class LocalDataManageTab(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideMiddle)
         root.addWidget(self.table, 1)
 
         self.query_btn.clicked.connect(self.on_query)
         self.reset_btn.clicked.connect(self.on_reset)
-        self.check_all_btn.clicked.connect(lambda: self._set_all_team_checked(True))
-        self.uncheck_all_btn.clicked.connect(lambda: self._set_all_team_checked(False))
-        self.team_list.itemChanged.connect(self.on_team_changed)
+        self.team_selector.selection_changed.connect(self.reload_manager_options)
         self.edit_btn.clicked.connect(self.on_edit_selected)
         self.delete_btn.clicked.connect(self.on_delete_selected)
+        self._fit_table_columns()
+
+    def _fit_table_columns(self) -> None:
+        fit_table_columns(
+            self.table,
+            min_width=86,
+            max_width=240,
+            padding=28,
+            fixed_widths={7: 220},
+        )
+
+    def apply_view_scale(self, factor: float) -> None:
+        for edit in (self.start_date, self.end_date):
+            configure_date_edit(edit, factor)
+        self._fit_table_columns()
 
     def _selected_team_ids(self) -> list[int]:
-        ids: list[int] = []
-        for i in range(self.team_list.count()):
-            item = self.team_list.item(i)
-            if item is not None and item.checkState() == Qt.Checked:
-                ids.append(int(item.data(Qt.UserRole) or 0))
-        return [x for x in ids if x > 0]
+        return self.team_selector.checked_ids()
 
     def _set_all_team_checked(self, checked: bool) -> None:
-        self._updating_team_filter = True
-        state = Qt.Checked if checked else Qt.Unchecked
-        for i in range(self.team_list.count()):
-            item = self.team_list.item(i)
-            if item is not None:
-                item.setCheckState(state)
-        self._updating_team_filter = False
-        self.reload_manager_options()
+        self.team_selector.set_all_checked(checked)
 
-    def reload_team_filters(self) -> None:
+    def reload_team_filters(self, reset: bool = False) -> None:
         teams = self.admin_data_service.list_team_options()
-        self._updating_team_filter = True
-        self.team_list.clear()
-        for team in teams:
-            suffix = "" if int(team.get("is_active", 1)) == 1 else " [已归档]"
-            label = f"{team.get('region', '')} / {team.get('team_name', '')}{suffix}"
-            item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, int(team.get("id", 0) or 0))
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked)
-            self.team_list.addItem(item)
-        self._updating_team_filter = False
+        checked = self._selected_team_ids()
+        select_all = reset or len(checked) == self.team_list.count()
+        blocked = self.team_selector.blockSignals(True)
+        try:
+            self.team_selector.set_teams(teams, checked_ids=None if select_all else checked)
+        finally:
+            self.team_selector.blockSignals(blocked)
         self.reload_manager_options()
 
     def reload_manager_options(self) -> None:
         team_ids = self._selected_team_ids()
+        if not team_ids:
+            self._rows = []
+            with batch_table_update(self.table):
+                self.table.setRowCount(0)
         managers = self.admin_data_service.list_account_manager_options(team_ids=team_ids)
         current = int(self.manager_combo.currentData() or 0)
         self.manager_combo.blockSignals(True)
@@ -284,11 +319,6 @@ class LocalDataManageTab(QWidget):
         self.manager_combo.setCurrentIndex(target)
         self.manager_combo.blockSignals(False)
 
-    def on_team_changed(self, _item: QListWidgetItem) -> None:
-        if self._updating_team_filter:
-            return
-        self.reload_manager_options()
-
     def on_query(self) -> None:
         team_ids = self._selected_team_ids()
         manager_id = int(self.manager_combo.currentData() or 0)
@@ -302,31 +332,38 @@ class LocalDataManageTab(QWidget):
             source_file_keyword=self.source_file_edit.text().strip(),
         )
         self._rows = rows
-        self.table.setRowCount(len(rows))
-        for row_idx, row in enumerate(rows):
-            values = [
-                str(row.get("id", "")),
-                str(row.get("record_date", "")),
-                str(row.get("region", "")),
-                str(row.get("team_name_snapshot", "")),
-                str(row.get("team_manager_name_snapshot", "")),
-                str(row.get("account_manager_name_snapshot", "")),
-                str(row.get("source_type", "")),
-                str(row.get("source_file", "")),
-                f"{float(row.get('repayment_amount_daily', 0) or 0):.2f}",
-                f"{float(row.get('loan_amount_daily', 0) or 0):.2f}",
-                str(int(row.get("intention_daily", 0) or 0)),
-                str(int(row.get("visit_count_daily", 0) or 0)),
-                str(int(row.get("signing_count_daily", 0) or 0)),
-                str(int(row.get("quality_visit_count_daily", 0) or 0)),
-                str(int(row.get("debt_case_submit_count_daily", 0) or 0)),
-                str(int(row.get("version", 0) or 0)),
-                str(row.get("updated_at", "")),
-                str(row.get("remark", "")),
-            ]
-            for col_idx, value in enumerate(values):
-                self.table.setItem(row_idx, col_idx, QTableWidgetItem(value))
-        self.table.resizeColumnsToContents()
+        with batch_table_update(self.table):
+            self.table.clearSelection()
+            self.table.setRowCount(len(rows))
+            for row_idx, row in enumerate(rows):
+                values = [
+                    str(row.get("id", "")),
+                    str(row.get("record_date", "")),
+                    str(row.get("region", "")),
+                    str(row.get("team_name_snapshot", "")),
+                    str(row.get("team_manager_name_snapshot", "")),
+                    str(row.get("account_manager_name_snapshot", "")),
+                    str(row.get("source_type", "")),
+                    str(row.get("source_file", "")),
+                    f"{float(row.get('repayment_amount_daily', 0) or 0):.2f}",
+                    f"{float(row.get('loan_amount_daily', 0) or 0):.2f}",
+                    str(int(row.get("intention_daily", 0) or 0)),
+                    str(int(row.get("visit_count_daily", 0) or 0)),
+                    str(int(row.get("signing_count_daily", 0) or 0)),
+                    str(int(row.get("quality_visit_count_daily", 0) or 0)),
+                    str(int(row.get("debt_case_submit_count_daily", 0) or 0)),
+                    str(int(row.get("version", 0) or 0)),
+                    str(row.get("updated_at", "")),
+                    str(row.get("remark", "")),
+                ]
+                for col_idx, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if col_idx in (7, 17):
+                        item.setToolTip(value)
+                    if col_idx != 7:
+                        item.setTextAlignment(Qt.AlignCenter)
+                    self.table.setItem(row_idx, col_idx, item)
+            self._fit_table_columns()
 
     def _selected_row_ids(self) -> list[int]:
         ids: list[int] = []
@@ -352,10 +389,12 @@ class LocalDataManageTab(QWidget):
         if dialog_exec(dialog) != QDialog.Accepted:
             return
 
-        ok, message, updates = dialog.collect_updates()
-        if not ok:
-            QMessageBox.warning(self, "校验失败", message)
-            return
+        updates = dialog.validated_updates
+        if not updates:
+            ok, message, updates = dialog.collect_updates()
+            if not ok:
+                QMessageBox.warning(self, "校验失败", message)
+                return
 
         ok, message, _after = self.admin_data_service.update_daily_record(
             row_id=row_id,
@@ -366,7 +405,7 @@ class LocalDataManageTab(QWidget):
             QMessageBox.warning(self, "保存失败", message)
             return
 
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.on_query()
         self.records_changed.emit()
 
@@ -387,7 +426,7 @@ class LocalDataManageTab(QWidget):
             return
 
         success, failed = self.admin_data_service.delete_daily_records(ids, operator=self._operator())
-        QMessageBox.information(self, "提示", f"删除完成：成功 {success}，失败 {failed}")
+        show_window_toast(self, f"删除完成：成功 {success}，失败 {failed}", "warning" if failed else "success")
         self.on_query()
         self.records_changed.emit()
 
@@ -396,5 +435,6 @@ class LocalDataManageTab(QWidget):
         self.end_date.setDate(QDate.currentDate())
         self.source_combo.setCurrentText("全部")
         self.source_file_edit.clear()
-        self.reload_team_filters()
+        self.team_selector.search.clear()
+        self.reload_team_filters(reset=True)
         self.on_query()

@@ -205,6 +205,56 @@ def main():
             "pre-scheduled natural-month rule must survive historical import",
         )
 
+        # Verify cycle rule CRUD (list / update / delete) and historical-data protection
+        crud_db = DatabaseManager(str(temp_dir / "cycle_crud.db"))
+        crud_db.initialize()
+        crud_service = _build_service(crud_db)
+        ok, _msg, _st = crud_service.update_initial_rule("calendar_month", 1, "test_admin")
+        _assert(ok, "crud test should save initial calendar_month rule")
+        ok, _msg, _st = crud_service.lock_active_rule("test_admin")
+        _assert(ok, "crud test should lock initial rule")
+        ok, _msg, _st = crud_service.schedule_successor_rule("fixed_start_day", 15, "2028-01-15", "test_admin")
+        _assert(ok, "crud test should schedule a future fixed_start_day rule")
+
+        records = crud_service.list_rule_records()
+        _assert(len(records) >= 2, "list_rule_records should return baseline and scheduled rule")
+        baseline_rec = records[0]
+        future_rec = records[-1]
+        _assert(baseline_rec["is_baseline"] is True, "first rule should be marked baseline")
+        _assert(baseline_rec["can_delete"] is False, "baseline rule must not be deletable")
+        _assert(future_rec["can_edit"] is True, "unreferenced future rule should be editable")
+        _assert(future_rec["can_delete"] is True, "unreferenced future rule should be deletable")
+
+        filtered = crud_service.list_rule_records(keyword="2028-01-15")
+        _assert(len(filtered) == 1 and filtered[0]["id"] == future_rec["id"], "keyword search should match future rule")
+
+        ok, msg, _st = crud_service.update_rule_by_id(
+            baseline_rec["id"],
+            rule_mode="fixed_start_day",
+            start_day=10,
+            effective_from="1900-01-01",
+            operator="test_admin",
+        )
+        _assert(not ok, "locked baseline rule must reject direct edit")
+
+        ok, msg, _st = crud_service.update_rule_by_id(
+            future_rec["id"],
+            rule_mode="fixed_start_day",
+            start_day=20,
+            effective_from="2028-02-20",
+            operator="test_admin",
+        )
+        _assert(ok, f"future unreferenced rule should update cleanly: {msg}")
+        updated_records = crud_service.list_rule_records(keyword="2028-02-20")
+        _assert(len(updated_records) == 1 and int(updated_records[0]["start_day"]) == 20, "updated rule should reflect new start_day and effective_from")
+
+        ok, msg, _st = crud_service.delete_rule_by_id(baseline_rec["id"], operator="test_admin")
+        _assert(not ok, "baseline rule must reject delete")
+
+        ok, msg, _st = crud_service.delete_rule_by_id(future_rec["id"], operator="test_admin")
+        _assert(ok, f"future unreferenced rule should delete cleanly: {msg}")
+        _assert(len(crud_service.list_rule_records(keyword="2028-02-20")) == 0, "deleted rule must be removed")
+
         print("[settlement_cycle_config] PASS")
         return 0
     finally:

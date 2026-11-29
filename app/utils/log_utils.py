@@ -3,22 +3,16 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from app.utils.paths import app_data_dir
+from app.utils.paths import ensure_app_data_dir
 
 
 APP_LOGGER_NAME = "team_report_app"
 
 
-def _logs_dir() -> Path:
-    log_dir = app_data_dir("logs")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir
-
-
 def configure_app_logging() -> Path:
     """配置项目级日志输出到 logs/app.log。"""
 
-    log_path = _logs_dir() / "app.log"
+    log_path = ensure_app_data_dir("logs") / "app.log"
     logger = logging.getLogger(APP_LOGGER_NAME)
     logger.setLevel(logging.INFO)
 

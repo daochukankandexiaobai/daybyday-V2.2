@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -222,7 +223,7 @@ class ConfigPackService:
     def load_config_pack(self, path: str) -> Dict[str, Any]:
         source = Path(path)
         try:
-            payload = json.loads(source.read_text(encoding="utf-8"))
+            payload = json.loads(source.read_text(encoding="utf-8-sig"))
         except Exception as exc:  # noqa: BLE001
             return {"_load_error": "读取 JSON 失败: {}".format(exc), "_source_file": str(source)}
         if not isinstance(payload, dict):
@@ -300,15 +301,6 @@ class ConfigPackService:
         metadata = self._pack_metadata(pack)
         template_changes = self._preview_template_changes(pack)
         warnings = list(validation.warnings)
-        for conflict in conflicts:
-            warnings.append(
-                "发现同名不同编码字段: 本机 {} / {}; 配置包 {} / {}".format(
-                    conflict.label,
-                    conflict.local_field_key,
-                    conflict.label,
-                    conflict.pack_field_key,
-                )
-            )
 
         preview = ConfigPackPreviewResult(
             metadata=metadata,
@@ -446,7 +438,7 @@ class ConfigPackService:
             skipped_count=counts["skipped"],
             conflict_count=len(preview.conflicts),
             health_result=health,
-            warnings=list(validation.warnings) + list(preview.warnings),
+            warnings=list(preview.warnings),
         )
 
     def backup_current_config(self, reason: str, operator: str = "admin") -> str:
@@ -551,15 +543,16 @@ class ConfigPackService:
     def run_health_check(self, operator: str = "admin") -> Dict[str, Any]:
         result = self.health_service.run_checks()
         summary = result.get("summary", {})
+        state = self.get_current_config_pack_state()
         self.update_config_pack_state(
-            current_pack_id=str(self.get_current_config_pack_state().get("current_pack_id", "")),
-            current_pack_version=str(self.get_current_config_pack_state().get("current_pack_version", "")),
-            imported_at=str(self.get_current_config_pack_state().get("imported_at", "")),
-            imported_by=str(self.get_current_config_pack_state().get("imported_by", "")),
-            import_mode=str(self.get_current_config_pack_state().get("import_mode", "")),
-            source_file=str(self.get_current_config_pack_state().get("source_file", "")),
+            current_pack_id=str(state.get("current_pack_id", "")),
+            current_pack_version=str(state.get("current_pack_version", "")),
+            imported_at=str(state.get("imported_at", "")),
+            imported_by=str(state.get("imported_by", "")),
+            import_mode=str(state.get("import_mode", "")),
+            source_file=str(state.get("source_file", "")),
             health_status=str(summary.get("status_label", "")),
-            notes=str(self.get_current_config_pack_state().get("notes", "")),
+            notes=str(state.get("notes", "")),
         )
         self._log("config_pack_health_check", "current", operator, after={"summary": summary}, result="success")
         return result
@@ -835,22 +828,34 @@ class ConfigPackService:
                 labels[label] = field_key
             if data_type not in DATA_TYPES:
                 result.errors.append("字段 {} data_type 不合法: {}".format(field_key, data_type))
+            if category and category not in {"raw_daily", "cumulative", "formula", "display", "config"}:
+                result.errors.append("字段 {} category 不合法: {}".format(field_key, category))
             if aggregation not in AGGREGATIONS:
                 result.errors.append("字段 {} aggregation 不合法: {}".format(field_key, aggregation))
-            if aggregation == "formula":
+            if aggregation in {"sum", "avg", "max", "min"} and data_type not in {"int", "amount", "money", "decimal", "percent"}:
+                result.errors.append("字段 {} 数值聚合不能用于非数值类型 {}".format(field_key, data_type))
+            if data_type in {"int", "amount", "money", "decimal", "percent"}:
+                raw_default = str(row.get("default_value", "") if row.get("default_value") is not None else "").strip()
+                if raw_default:
+                    try:
+                        parsed_default = float(raw_default)
+                    except (TypeError, ValueError):
+                        result.errors.append("字段 {} default_value 不是有效数字: {}".format(field_key, raw_default))
+                    else:
+                        if not math.isfinite(parsed_default) or parsed_default < 0:
+                            result.errors.append("字段 {} default_value 不能为负数或非有限值: {}".format(field_key, raw_default))
+            if aggregation == "formula" or category == "formula":
                 formula_key = formula_id or field_key
                 if not self.formula_service.is_formula_known(formula_key):
                     result.errors.append("字段 {} formula_id 不合法或缺失".format(field_key))
             elif formula_id and not self.formula_service.is_formula_known(formula_id):
                 result.errors.append("字段 {} formula_id 不合法: {}".format(field_key, formula_id))
-            elif category == "formula" and not self.formula_service.is_formula_known(field_key):
-                result.warnings.append("字段 {} 是派生字段但未声明可识别 formula_id".format(field_key))
         for field_key, count in sorted(seen.items()):
             if count > 1:
                 result.errors.append("field_key 重复: {}".format(field_key))
 
     def _validate_visibility(self, pack: Dict[str, Any], result: ConfigPackValidationResult) -> None:
-        fields = {str(row.get("field_key", "")) for row in self._pack_fields(pack)}
+        fields = {str(row.get("field_key", "") or "").strip() for row in self._pack_fields(pack)}
         rows = pack.get("field_page_visibility", [])
         if not isinstance(rows, list):
             return
@@ -866,20 +871,28 @@ class ConfigPackService:
                 result.warnings.append("页面配置包含未知 page_key: {}".format(page_key))
 
     def _validate_templates(self, pack: Dict[str, Any], result: ConfigPackValidationResult) -> None:
-        fields = {str(row.get("field_key", "")) for row in self._pack_fields(pack)}
+        fields = {str(row.get("field_key", "") or "").strip() for row in self._pack_fields(pack)}
         rows = pack.get("view_templates", [])
         if not isinstance(rows, list):
             return
-        for row in rows:
+        seen_templates: Dict[str, int] = {}
+        for index, row in enumerate(rows, start=1):
             if not isinstance(row, dict):
                 result.errors.append("view_templates 存在非对象项")
                 continue
             template_key = str(row.get("template_key", "") or "").strip()
+            if not template_key:
+                result.errors.append("view_templates 第 {} 项 template_key 不能为空".format(index))
+                continue
+            seen_templates[template_key] = seen_templates.get(template_key, 0) + 1
             raw = str(row.get("config_json", "{}") or "{}")
             try:
                 payload = json.loads(raw)
             except ValueError as exc:
                 result.errors.append("模板 {} config_json 非法: {}".format(template_key, exc))
+                continue
+            if not isinstance(payload, dict):
+                result.errors.append("模板 {} config_json 根节点必须是对象".format(template_key))
                 continue
             for field_key in self._field_keys_from_template_payload(payload):
                 if field_key not in fields:
@@ -888,6 +901,9 @@ class ConfigPackService:
                 for section in payload.get("sections", []) if isinstance(payload.get("sections", []), list) else []:
                     if isinstance(section, dict) and isinstance(section.get("field_keys"), list) and len(section.get("field_keys", [])) > 14:
                         result.warnings.append("PNG 模板 {} 单图字段超过 14 个".format(template_key))
+        for template_key, count in sorted(seen_templates.items()):
+            if count > 1:
+                result.errors.append("template_key 重复: {}".format(template_key))
 
     def _validate_local_label_conflicts(self, pack: Dict[str, Any], result: ConfigPackValidationResult) -> None:
         local_fields = self._list_current_field_definitions()
@@ -908,7 +924,7 @@ class ConfigPackService:
         counts = {"added": 0, "updated": 0, "disabled": 0, "templates": 0, "skipped": 0}
         local_keys = self._local_field_keys(conn)
         for row in self._pack_fields(pack):
-            field_key = str(row.get("field_key", "") or "")
+            field_key = str(row.get("field_key", "") or "").strip()
             if not field_key:
                 continue
             if field_key in conflict_keys:
@@ -920,17 +936,53 @@ class ConfigPackService:
             counts["added"] += 1
         return counts
 
+    @staticmethod
+    def _strip_conflict_keys_from_template(row: Dict[str, Any], conflict_keys: set) -> Dict[str, Any]:
+        if not conflict_keys:
+            return row
+        raw = str(row.get("config_json", "{}") or "{}")
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return row
+        if not isinstance(payload, dict):
+            return row
+        changed = False
+        for key in ("field_keys", "metric_field_keys"):
+            items = payload.get(key)
+            if isinstance(items, list):
+                filtered = [item for item in items if str(item).strip() not in conflict_keys]
+                if len(filtered) != len(items):
+                    payload[key] = filtered
+                    changed = True
+        for container_key in ("sections", "groups"):
+            containers = payload.get(container_key)
+            if isinstance(containers, list):
+                for item in containers:
+                    if isinstance(item, dict) and isinstance(item.get("field_keys"), list):
+                        filtered = [k for k in item["field_keys"] if str(k).strip() not in conflict_keys]
+                        if len(filtered) != len(item["field_keys"]):
+                            item["field_keys"] = filtered
+                            changed = True
+        if not changed:
+            return row
+        updated = dict(row)
+        updated["config_json"] = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return updated
+
     def _apply_merge_update(self, conn: Any, pack: Dict[str, Any], conflict_keys: set) -> Dict[str, int]:
         now = _now_str()
         counts = {"added": 0, "updated": 0, "disabled": 0, "templates": 0, "skipped": 0}
         local_keys = self._local_field_keys(conn)
         imported_keys = []
+        skipped_keys = set()
         for row in self._pack_fields(pack):
-            field_key = str(row.get("field_key", "") or "")
+            field_key = str(row.get("field_key", "") or "").strip()
             if not field_key:
                 continue
             if field_key in conflict_keys and field_key not in local_keys:
                 counts["skipped"] += 1
+                skipped_keys.add(field_key)
                 continue
             if field_key in local_keys:
                 self._upsert_field(conn, row, now)
@@ -944,12 +996,13 @@ class ConfigPackService:
             placeholders = ",".join(["?" for _ in imported_keys])
             conn.execute("DELETE FROM field_page_visibility WHERE field_key IN ({})".format(placeholders), imported_keys)
         for row in self._pack_visibility(pack):
-            if str(row.get("field_key", "")) in conflict_keys:
+            if str(row.get("field_key", "") or "").strip() in skipped_keys:
                 continue
             self._insert_visibility(conn, row, now)
 
         for row in self._pack_templates(pack):
-            self._insert_template(conn, row, now, replace=True)
+            sanitized = self._strip_conflict_keys_from_template(row, skipped_keys)
+            self._insert_template(conn, sanitized, now, replace=True)
             counts["templates"] += 1
         return counts
 
@@ -958,12 +1011,14 @@ class ConfigPackService:
         counts = {"added": 0, "updated": 0, "disabled": 0, "templates": 0, "skipped": 0}
         local_keys = self._local_field_keys(conn)
         pack_keys = set()
+        skipped_keys = set()
         for row in self._pack_fields(pack):
-            field_key = str(row.get("field_key", "") or "")
+            field_key = str(row.get("field_key", "") or "").strip()
             if not field_key:
                 continue
             if field_key in conflict_keys and field_key not in local_keys:
                 counts["skipped"] += 1
+                skipped_keys.add(field_key)
                 continue
             pack_keys.add(field_key)
             if field_key in local_keys:
@@ -974,17 +1029,21 @@ class ConfigPackService:
                 counts["added"] += 1
         extra_keys = sorted(key for key in local_keys if key not in pack_keys)
         for field_key in extra_keys:
-            cursor = conn.execute("UPDATE field_definitions SET enabled = 0, updated_at = ? WHERE field_key = ? AND enabled != 0", (now, field_key))
+            cursor = conn.execute(
+                "UPDATE field_definitions SET enabled = 0, updated_at = ? WHERE field_key = ? AND system_field = 0 AND enabled != 0",
+                (now, field_key),
+            )
             counts["disabled"] += int(cursor.rowcount or 0)
 
         conn.execute("DELETE FROM field_page_visibility")
         for row in self._pack_visibility(pack):
-            if str(row.get("field_key", "")) in conflict_keys:
+            if str(row.get("field_key", "") or "").strip() in skipped_keys:
                 continue
             self._insert_visibility(conn, row, now)
         conn.execute("DELETE FROM view_templates")
         for row in self._pack_templates(pack):
-            self._insert_template(conn, row, now, replace=False)
+            sanitized = self._strip_conflict_keys_from_template(row, skipped_keys)
+            self._insert_template(conn, sanitized, now, replace=False)
             counts["templates"] += 1
         return counts
 
@@ -1272,12 +1331,14 @@ class ConfigPackService:
         return changes
 
     @staticmethod
-    def _field_keys_from_template_payload(payload: Dict[str, Any]) -> List[str]:
+    def _field_keys_from_template_payload(payload: Any) -> List[str]:
+        if not isinstance(payload, dict):
+            return []
         result = []
         for key in ("field_keys", "metric_field_keys"):
             raw = payload.get(key, [])
             if isinstance(raw, list):
-                result.extend(str(item) for item in raw if str(item).strip())
+                result.extend(str(item).strip() for item in raw if str(item).strip())
         sections = payload.get("sections", [])
         if isinstance(sections, list):
             for section in sections:
@@ -1285,7 +1346,7 @@ class ConfigPackService:
                     continue
                 raw_keys = section.get("field_keys", [])
                 if isinstance(raw_keys, list):
-                    result.extend(str(item) for item in raw_keys if str(item).strip())
+                    result.extend(str(item).strip() for item in raw_keys if str(item).strip())
         groups = payload.get("groups", [])
         if isinstance(groups, list):
             for group in groups:
@@ -1293,23 +1354,19 @@ class ConfigPackService:
                     continue
                 raw_keys = group.get("field_keys", [])
                 if isinstance(raw_keys, list):
-                    result.extend(str(item) for item in raw_keys if str(item).strip())
+                    result.extend(str(item).strip() for item in raw_keys if str(item).strip())
         return result
 
     def _current_app_version(self) -> str:
-        if self.settings_service is not None:
-            getter = getattr(self.settings_service, "get", None)
-            if callable(getter):
-                value = str(getter("app_version", "") or "").strip()
-                if value:
-                    return value
         return str(APP_VERSION or "1.0.0")
 
     @staticmethod
     def _compare_versions(left: str, right: str) -> int:
         def parts(value: str) -> List[int]:
-            found = re.findall(r"\d+", str(value or ""))
-            return [int(item) for item in found[:4]] or [0]
+            match = re.match(r"^\s*v?(\d+(?:\.\d+)*)", str(value or ""))
+            if not match:
+                return [0]
+            return [int(item) for item in match.group(1).split(".")[:4]] or [0]
 
         l_parts = parts(left)
         r_parts = parts(right)

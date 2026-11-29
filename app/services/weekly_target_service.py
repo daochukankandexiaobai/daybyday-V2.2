@@ -2,10 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.utils.date_utils import (
-    now_iso,
-    parse_date,
-)
+from app.utils.date_utils import now_iso
 from app.utils.validators import safe_decimal, safe_int
 from app.services.settlement_cycle_service import SettlementCycleService
 from app.db.repositories import SettlementCycleRuleRepository
@@ -54,18 +51,6 @@ class WeeklyTargetService:
                 }
             )
         return weeks
-
-    def get_cycle_weeks_by_date(self, record_date: str) -> dict[str, Any]:
-        record_date_obj = parse_date(str(record_date or "").strip())
-        cycle = self.settlement_cycle_service.cycle_for_date(record_date_obj)
-        rule_key = self.settlement_cycle_service.rule_key_for_date(record_date_obj)
-        return {
-            "settlement_cycle_code": cycle.code,
-            "settlement_cycle_rule_key": rule_key,
-            "cycle_start_date": cycle.start.isoformat(),
-            "cycle_end_date": cycle.end_inclusive.isoformat(),
-            "weeks": self.get_cycle_weeks(cycle.code, rule_key),
-        }
 
     def get_cycle_matrix_for_team(
         self,

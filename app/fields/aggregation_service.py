@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from app.fields.formula_service import FormulaService
@@ -91,7 +92,7 @@ class AggregationService:
         formula_map: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         raw_rules = {}
-        formula_rules = dict(formula_map or {})
+        formula_rules = {}
         for field_def in field_definitions:
             field_key = _get_attr_or_key(field_def, "field_key") or _get_attr_or_key(field_def, "key")
             if not field_key:
@@ -104,6 +105,8 @@ class AggregationService:
                     formula_rules[str(field_key)] = str(formula_id)
                 continue
             raw_rules[str(field_key)] = normalized
+        if formula_map:
+            formula_rules.update(formula_map)
         return self.aggregate_raw_then_formula(rows, raw_rules, formula_rules)
 
 
@@ -121,12 +124,15 @@ def normalize_aggregation(aggregation: str) -> str:
 def _numeric_values(values: Iterable[Any]) -> List[float]:
     numbers = []
     for value in values:
-        if _is_empty(value):
+        if _is_empty(value) or isinstance(value, bool):
             continue
         try:
-            numbers.append(float(value))
+            parsed = float(value)
         except (TypeError, ValueError):
             continue
+        if not math.isfinite(parsed):
+            continue
+        numbers.append(parsed)
     return numbers
 
 

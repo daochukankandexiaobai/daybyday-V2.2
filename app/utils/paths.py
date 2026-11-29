@@ -48,13 +48,18 @@ def app_data_dir(name: str) -> Path:
     return app_data_root() / normalized
 
 
+def ensure_app_data_dir(name: str) -> Path:
+    path = app_data_dir(name)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def ensure_app_data_dirs() -> Dict[str, Path]:
-    result = {}
-    for name in APP_DATA_DIRS:
-        path = app_data_dir(name)
-        path.mkdir(parents=True, exist_ok=True)
-        result[name] = path
-    return result
+    return {name: ensure_app_data_dir(name) for name in APP_DATA_DIRS}
+
+
+def brand_logo_path() -> Path:
+    return resource_path("assets", "银税logo.png")
 
 
 def _safe_app_dir_name() -> str:

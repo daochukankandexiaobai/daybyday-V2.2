@@ -327,7 +327,15 @@ class ImportService:
             end_obj = parse_date(cycle_end)
         except (TypeError, ValueError):
             return []
-        if start_obj.day == 29 and end_obj.day == 28:
+        is_legacy_standard = start_obj.day == 29 and end_obj.day == 28
+        is_legacy_non_leap_march = (
+            start_obj.month == 3
+            and start_obj.day == 1
+            and end_obj.month == 3
+            and end_obj.day == 28
+            and not (start_obj.year % 4 == 0 and (start_obj.year % 100 != 0 or start_obj.year % 400 == 0))
+        )
+        if is_legacy_standard or is_legacy_non_leap_march:
             return [
                 {
                     "rule_key": "legacy_29",

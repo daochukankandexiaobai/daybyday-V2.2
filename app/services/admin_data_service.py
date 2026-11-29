@@ -24,7 +24,12 @@ class AdminDataService:
         return self.team_repo.list_teams(include_inactive=True)
 
     def list_account_manager_options(self, team_ids: list[int] | None = None) -> list[dict[str, Any]]:
-        normalized_team_ids = sorted({int(x) for x in (team_ids or []) if int(x) > 0})
+        if team_ids is not None:
+            normalized_team_ids = sorted({int(x) for x in team_ids if int(x) > 0})
+            if not normalized_team_ids:
+                return []
+        else:
+            normalized_team_ids = []
         members: list[dict[str, Any]] = []
         if normalized_team_ids:
             for team_id in normalized_team_ids:
@@ -72,7 +77,12 @@ class AdminDataService:
         source_type: str = "",
         source_file_keyword: str = "",
     ) -> list[dict[str, Any]]:
-        normalized_team_ids = sorted({int(x) for x in (team_ids or []) if int(x) > 0})
+        if team_ids is not None:
+            normalized_team_ids = sorted({int(x) for x in team_ids if int(x) > 0})
+            if not normalized_team_ids:
+                return []
+        else:
+            normalized_team_ids = []
         source_type_filter = ""
         normalized_source = str(source_type or "").strip()
         if normalized_source and normalized_source not in {"All", "全部"}:
@@ -140,6 +150,7 @@ class AdminDataService:
             rows=[payload],
             source_type=source_type,
             source_file=source_file,
+            allow_all_fields=True,
         )
         if not ok:
             return False, msg, None

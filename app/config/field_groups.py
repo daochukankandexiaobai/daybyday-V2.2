@@ -94,7 +94,7 @@ PREVIEW_CONVERSION_FIELD_KEYS: Tuple[str, ...] = (
     "daily_approval_rate",
     "repayment_customer_count_daily",
     "daily_sales_conversion_rate",
-    "warrant_conversion_rate",
+    "daily_warrant_conversion_rate",
 )
 
 PREVIEW_SPECIAL_BUSINESS_FIELD_KEYS: Tuple[str, ...] = (

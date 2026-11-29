@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable
 
 
 class FieldConfigRepository:
@@ -19,65 +19,6 @@ class FieldConfigRepository:
     def count_view_templates(self) -> int:
         row = self.conn.execute("SELECT COUNT(1) AS c FROM view_templates").fetchone()
         return int(row["c"] if row is not None else 0)
-
-    def get_field_definition(self, field_key: str) -> Optional[Dict[str, Any]]:
-        row = self.conn.execute(
-            "SELECT * FROM field_definitions WHERE field_key = ?",
-            (field_key,),
-        ).fetchone()
-        return dict(row) if row is not None else None
-
-    def list_field_definitions(self) -> List[Dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT *
-            FROM field_definitions
-            ORDER BY id
-            """
-        ).fetchall()
-        return [dict(row) for row in rows]
-
-    def list_page_visibility(self, page_key: str = "") -> List[Dict[str, Any]]:
-        if page_key:
-            rows = self.conn.execute(
-                """
-                SELECT *
-                FROM field_page_visibility
-                WHERE page_key = ?
-                ORDER BY display_order, id
-                """,
-                (page_key,),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """
-                SELECT *
-                FROM field_page_visibility
-                ORDER BY page_key, display_order, id
-                """
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def list_view_templates(self, page_key: str = "") -> List[Dict[str, Any]]:
-        if page_key:
-            rows = self.conn.execute(
-                """
-                SELECT *
-                FROM view_templates
-                WHERE page_key = ?
-                ORDER BY is_default DESC, id
-                """,
-                (page_key,),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """
-                SELECT *
-                FROM view_templates
-                ORDER BY page_key, is_default DESC, id
-                """
-            ).fetchall()
-        return [dict(row) for row in rows]
 
     def upsert_default_field_definitions(self, rows: Iterable[Dict[str, Any]], now: str) -> int:
         inserted = 0
@@ -118,19 +59,20 @@ class FieldConfigRepository:
                 inserted += 1
                 continue
 
+            is_system = int(row.get("system_field", 1) or 0)
             self.conn.execute(
                 """
                 UPDATE field_definitions
                 SET system_field = CASE WHEN system_field = 1 THEN 1 ELSE ? END,
                     formula_id = CASE
-                        WHEN system_field = 1
+                        WHEN (system_field = 1 OR ? = 1)
                          AND (formula_id IS NULL OR formula_id = '')
                          AND ? <> '' THEN ?
                         ELSE formula_id
                     END,
                     storage_type = CASE
                         WHEN storage_type IS NULL OR storage_type = '' THEN ?
-                        WHEN system_field = 1 AND storage_type = 'display_only' THEN ?
+                        WHEN (system_field = 1 OR ? = 1) AND storage_type = 'display_only' THEN ?
                         ELSE storage_type
                     END,
                     storage_column = CASE
@@ -141,10 +83,12 @@ class FieldConfigRepository:
                 WHERE field_key = ?
                 """,
                 (
-                    int(row.get("system_field", 1) or 0),
+                    is_system,
+                    is_system,
                     row.get("formula_id", ""),
                     row.get("formula_id", ""),
                     row.get("storage_type", "display_only"),
+                    is_system,
                     row.get("storage_type", "display_only"),
                     row.get("storage_column", ""),
                     now,

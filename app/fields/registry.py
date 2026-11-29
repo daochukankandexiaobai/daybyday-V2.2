@@ -89,8 +89,12 @@ def build_default_page_visibility_rows() -> List[Dict[str, Any]]:
             )
 
     png_order = 1
+    seen_png_fields = set()
     for section in sorted(PNG_SECTION_PROFILES, key=lambda item: item.index):
         for field_key in section.field_keys:
+            if field_key in seen_png_fields:
+                continue
+            seen_png_fields.add(field_key)
             rows.append(
                 {
                     "field_key": field_key,

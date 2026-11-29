@@ -2,14 +2,14 @@
 ; The packaged executable is x64 because the bundled Win7 Python runtime is x64.
 
 #define MyAppName "day by day"
-#define MyAppVersion "2.2.3"
+#define MyAppVersion "2.3.0"
 #define MyAppExeName "day by day.exe"
 
 [Setup]
 AppId={{2B633C6D-1A9C-493E-8B82-D9D33199D94B}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppVerName=day by day V2.2.3
+AppVerName=day by day V{#MyAppVersion}
 DefaultDirName={localappdata}\day by day
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

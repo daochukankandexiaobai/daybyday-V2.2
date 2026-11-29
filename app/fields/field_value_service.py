@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import math
 import sqlite3
-from datetime import datetime
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 from app.config.field_registry import (
@@ -18,35 +18,45 @@ from app.config.field_registry import (
     get_field,
 )
 from app.db.database import DatabaseManager
+from app.utils.date_utils import now_iso
 
 
 DECIMAL_DATA_TYPES = {DATA_TYPE_AMOUNT, DATA_TYPE_PERCENT, "money", "decimal"}
 TEXT_DATA_TYPES = {DATA_TYPE_TEXT, DATA_TYPE_TEXTAREA, "date"}
 
 
-def _now_str() -> str:
-    return datetime.now().isoformat(timespec="seconds")
-
-
 class FieldValueService:
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
 
-    def get_value(self, record: Dict[str, Any], field_key: str) -> Any:
-        field_def = self._get_field_def(field_key)
+    def get_value(
+        self,
+        record: Dict[str, Any],
+        field_key: str,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Any:
+        field_def = self._get_field_def(field_key, conn=conn)
         storage_type = self._storage_type(field_def)
         storage_column = self._storage_column(field_def, field_key)
 
         if storage_type == STORAGE_FIXED_COLUMN:
             if storage_column in record:
-                return self.normalize_value(field_def, record.get(storage_column))
+                raw_value = record.get(storage_column)
+                if field_key == "account_manager_id" and raw_value is not None and str(raw_value).strip() != "":
+                    try:
+                        return int(raw_value)
+                    except (TypeError, ValueError):
+                        pass
+                return self.normalize_value(field_def, raw_value)
             return self.normalize_value(field_def, None)
 
         if storage_type == STORAGE_DYNAMIC_METRIC:
+            if field_key in record:
+                return self.normalize_value(field_def, record.get(field_key))
             record_id = self._record_primary_id(record)
             if record_id <= 0:
                 return self.normalize_value(field_def, None)
-            value = self._read_dynamic_value(record_id, field_key)
+            value = self._read_dynamic_value(record_id, field_key, conn=conn)
             return self.normalize_value(field_def, value)
 
         return record.get(field_key, self.normalize_value(field_def, None))
@@ -75,7 +85,7 @@ class FieldValueService:
                     "UPDATE daily_records SET {} = ?, updated_at = ? WHERE id = ?".format(
                         self._quote_identifier(storage_column)
                     ),
-                    (normalized, _now_str(), normalized_record_id),
+                    (normalized, now_iso(), normalized_record_id),
                 )
                 return
             with self.db.get_connection() as local_conn:
@@ -83,7 +93,7 @@ class FieldValueService:
                     "UPDATE daily_records SET {} = ?, updated_at = ? WHERE id = ?".format(
                         self._quote_identifier(storage_column)
                     ),
-                    (normalized, _now_str(), normalized_record_id),
+                    (normalized, now_iso(), normalized_record_id),
                 )
                 local_conn.commit()
             return
@@ -96,9 +106,14 @@ class FieldValueService:
             raise ValueError("字段不可写入: {}".format(field_key))
         raise ValueError("未知字段存储类型: {}".format(storage_type))
 
-    def get_values(self, record_id: int, field_keys: Iterable[str]) -> Dict[str, Any]:
-        record = self.read_record_with_dynamic_values(record_id)
-        return {field_key: self.get_value(record, field_key) for field_key in field_keys}
+    def get_values(
+        self,
+        record_id: int,
+        field_keys: Iterable[str],
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Dict[str, Any]:
+        record = self.read_record_with_dynamic_values(record_id, conn=conn)
+        return {field_key: self.get_value(record, field_key, conn=conn) for field_key in field_keys}
 
     def set_values(
         self,
@@ -106,36 +121,51 @@ class FieldValueService:
         values_dict: Dict[str, Any],
         conn: Optional[sqlite3.Connection] = None,
     ) -> None:
-        for field_key, value in values_dict.items():
-            self.set_value(record_id, field_key, value, conn=conn)
+        if conn is not None:
+            for field_key, value in values_dict.items():
+                self.set_value(record_id, field_key, value, conn=conn)
+            return
+        with self.db.transaction() as local_conn:
+            for field_key, value in values_dict.items():
+                self.set_value(record_id, field_key, value, conn=local_conn)
 
-    def read_record_with_dynamic_values(self, record_id: int) -> Dict[str, Any]:
+    def read_record_with_dynamic_values(
+        self,
+        record_id: int,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Dict[str, Any]:
         normalized_record_id = int(record_id or 0)
         if normalized_record_id <= 0:
             return {}
 
-        with self.db.get_connection() as conn:
-            record_row = conn.execute(
-                "SELECT * FROM daily_records WHERE id = ?",
-                (normalized_record_id,),
-            ).fetchone()
-            if record_row is None:
-                return {}
-            record = dict(record_row)
-            dynamic_rows = conn.execute(
-                """
-                SELECT field_key, value_number, value_text
-                FROM daily_metric_values
-                WHERE record_id = ?
-                """,
-                (normalized_record_id,),
-            ).fetchall()
+        if conn is None:
+            with self.db.get_connection() as local_conn:
+                return self.read_record_with_dynamic_values(normalized_record_id, conn=local_conn)
+
+        record_row = conn.execute(
+            "SELECT * FROM daily_records WHERE id = ?",
+            (normalized_record_id,),
+        ).fetchone()
+        if record_row is None:
+            return {}
+        record = dict(record_row)
+        dynamic_rows = conn.execute(
+            """
+            SELECT field_key, value_number, value_text
+            FROM daily_metric_values
+            WHERE record_id = ?
+            """,
+            (normalized_record_id,),
+        ).fetchall()
 
         for row in dynamic_rows:
             field_key = str(row["field_key"])
-            field_def = self._get_field_def(field_key)
+            field_def = self._get_field_def(field_key, conn=conn)
             raw_value = row["value_text"] if row["value_text"] is not None else row["value_number"]
-            record[field_key] = self.normalize_value(field_def, raw_value)
+            try:
+                record[field_key] = self.normalize_value(field_def, raw_value)
+            except ValueError:
+                record[field_key] = self.normalize_value(field_def, None)
         return record
 
     def normalize_value(self, field_def: Any, value: Any) -> Any:
@@ -144,39 +174,62 @@ class FieldValueService:
             raise ValueError(message)
 
         data_type = self._data_type(field_def)
-        if value is None or str(value).strip() == "":
-            value = self._default_value(field_def)
+        is_empty = value is None or (isinstance(value, str) and value.strip() == "")
+        if is_empty:
+            default_value = self._default_value(field_def)
+            if isinstance(default_value, str):
+                default_value = default_value.strip()
+            value = default_value
+            is_empty = value is None or value == ""
 
+        if data_type == DATA_TYPE_PERCENT and is_empty:
+            return None
         if data_type == DATA_TYPE_INT:
-            return int(float(value or 0))
+            if is_empty:
+                return 0
+            try:
+                return int(float(value))
+            except (TypeError, ValueError):
+                return 0
         if data_type in DECIMAL_DATA_TYPES:
-            return float(value or 0)
+            if is_empty:
+                return 0.0
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return 0.0
         if data_type in TEXT_DATA_TYPES:
-            return str(value or "")
+            return "" if value is None else str(value)
         return value
 
     def validate_value(self, field_def: Any, value: Any) -> Tuple[bool, str]:
         data_type = self._data_type(field_def)
         label = self._label(field_def)
-        if value is None or str(value).strip() == "":
+        if value is None or (isinstance(value, str) and value.strip() == ""):
             return True, ""
 
         if data_type == DATA_TYPE_INT:
+            if isinstance(value, bool):
+                return False, "{}必须是整数".format(label)
             try:
                 number = float(value)
             except (TypeError, ValueError):
                 return False, "{}必须是整数".format(label)
-            if not number.is_integer():
+            if not math.isfinite(number) or not number.is_integer():
                 return False, "{}必须是整数".format(label)
             if number < 0:
                 return False, "{}不能为负数".format(label)
             return True, ""
 
         if data_type in DECIMAL_DATA_TYPES:
+            if isinstance(value, bool):
+                return False, "{}必须是数字".format(label)
             try:
                 number = float(value)
             except (TypeError, ValueError):
                 return False, "{}必须是数字".format(label)
+            if not math.isfinite(number):
+                return False, "{}必须是有效数字".format(label)
             if number < 0:
                 return False, "{}不能为负数".format(label)
             return True, ""
@@ -244,21 +297,28 @@ class FieldValueService:
             return str(field_def.get("storage_column") or field_key)
         return str(getattr(field_def, "storage_column", "") or field_key)
 
-    def _read_dynamic_value(self, record_id: int, field_key: str) -> Any:
-        with self.db.get_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT value_number, value_text
-                FROM daily_metric_values
-                WHERE record_id = ? AND field_key = ?
-                """,
-                (record_id, field_key),
-            ).fetchone()
-            if row is None:
-                return None
-            if row["value_text"] is not None:
-                return row["value_text"]
-            return row["value_number"]
+    def _read_dynamic_value(
+        self,
+        record_id: int,
+        field_key: str,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Any:
+        if conn is None:
+            with self.db.get_connection() as local_conn:
+                return self._read_dynamic_value(record_id, field_key, conn=local_conn)
+        row = conn.execute(
+            """
+            SELECT value_number, value_text
+            FROM daily_metric_values
+            WHERE record_id = ? AND field_key = ?
+            """,
+            (record_id, field_key),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["value_text"] is not None:
+            return row["value_text"]
+        return row["value_number"]
 
     def _upsert_dynamic_value(
         self,
@@ -274,9 +334,9 @@ class FieldValueService:
             value_text = None
         else:
             value_number = None
-            value_text = str(value or "")
+            value_text = "" if value is None else str(value)
 
-        now = _now_str()
+        now = now_iso()
         if conn is not None:
             conn.execute(
                 """

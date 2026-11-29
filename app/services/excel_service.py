@@ -139,10 +139,13 @@ class ExcelService:
     def _raw_value_for_field_def(self, field_def: dict, row: dict):
         field_key = str(field_def.get("field_key", ""))
         if field_key == "settlement_cycle_code":
+            stored_cycle_code = str(row.get("settlement_cycle_code", "") or "").strip()
+            if stored_cycle_code:
+                return self.settlement_cycle_service.cycle_display_code(cycle_code=stored_cycle_code)
             record_date = str(row.get("record_date", ""))
             if record_date.strip():
                 return self.settlement_cycle_service.cycle_display_code(record_date=record_date)
-            return self.settlement_cycle_service.cycle_display_code(cycle_code=str(row.get("settlement_cycle_code", "")))
+            return ""
 
         if str(field_def.get("storage_type") or "") == "dynamic_metric":
             try:
@@ -355,7 +358,7 @@ class ExcelService:
             headers=headers,
             rows=data,
             amount_cols=set(),
-            int_cols={1, 9},
+            int_cols={1, 11},
             pct_cols=set(),
         )
 

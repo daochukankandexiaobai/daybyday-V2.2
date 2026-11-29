@@ -18,7 +18,11 @@ from app.fields.display_config_service import DisplayFieldConfigService
 from app.fields.field_value_service import FieldValueService
 from app.fields.formula_service import (
     FORMULA_APPROVAL_RATE,
+    FORMULA_DAILY_APPROVAL_RATE,
+    FORMULA_DAILY_QUALITY_VISIT_RATE,
+    FORMULA_DAILY_SALES_CONVERSION_RATE,
     FORMULA_DAILY_SIGN_RATE,
+    FORMULA_DAILY_WARRANT_CONVERSION_RATE,
     FORMULA_QUALITY_VISIT_RATE,
     FORMULA_REPAYMENT_CONVERSION_RATE,
     FORMULA_SALES_CONVERSION_RATE,
@@ -257,9 +261,11 @@ class RecordService:
         self,
         payload: dict[str, Any],
         apply_defaults_for_missing: bool = True,
+        allow_all_fields: bool = False,
     ) -> dict[str, Any]:
         metrics: dict[str, Any] = {}
-        for field_key, field_def in self._entry_field_map().items():
+        field_map = self._all_editable_field_map() if allow_all_fields else self._entry_field_map()
+        for field_key, field_def in field_map.items():
             if field_key not in payload:
                 if apply_defaults_for_missing:
                     metrics[field_key] = self.field_value_service.normalize_value(field_def, None)
@@ -267,8 +273,34 @@ class RecordService:
             metrics[field_key] = self.field_value_service.normalize_value(field_def, payload.get(field_key))
         return metrics
 
-    def _split_storage_values(self, values: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _all_editable_field_map(self) -> Dict[str, Dict[str, Any]]:
         field_map = self._entry_field_map()
+        for field_def in self._all_daily_metric_field_definitions():
+            field_key = str(field_def.get("field_key", ""))
+            if field_key and field_key not in field_map:
+                field_map[field_key] = field_def
+        for field_key in DAILY_INT_FIELDS:
+            field_map.setdefault(
+                field_key,
+                {"field_key": field_key, "label": field_key, "data_type": "int", "storage_type": STORAGE_FIXED_COLUMN, "storage_column": field_key},
+            )
+        for field_key in DAILY_AMOUNT_FIELDS:
+            field_map.setdefault(
+                field_key,
+                {"field_key": field_key, "label": field_key, "data_type": "amount", "storage_type": STORAGE_FIXED_COLUMN, "storage_column": field_key},
+            )
+        field_map.setdefault(
+            "remark",
+            {"field_key": "remark", "label": "备注", "data_type": "text", "storage_type": STORAGE_FIXED_COLUMN, "storage_column": "remark"},
+        )
+        return field_map
+
+    def _split_storage_values(
+        self,
+        values: dict[str, Any],
+        allow_all_fields: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        field_map = self._all_editable_field_map() if allow_all_fields else self._entry_field_map()
         fixed_values: dict[str, Any] = {}
         dynamic_values: dict[str, Any] = {}
         for field_key, value in values.items():
@@ -309,23 +341,14 @@ class RecordService:
             values[field_key] = safe_decimal(raw_value)
         return values
 
-    def _dynamic_values_changed(self, record_id: int, dynamic_values: dict[str, Any]) -> bool:
+    def _dynamic_values_changed(self, record_id: int, dynamic_values: dict[str, Any], conn=None) -> bool:
         if not dynamic_values:
             return False
-        current = self.field_value_service.get_values(int(record_id), dynamic_values.keys())
+        current = self.field_value_service.get_values(int(record_id), dynamic_values.keys(), conn=conn)
         for key, value in dynamic_values.items():
             if current.get(key) != value:
                 return True
         return False
-
-    @classmethod
-    def _sum_rows(cls, rows: list[dict[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key in cls._AMOUNT_FIELDS:
-            result[key] = sum(float(row.get(key, 0) or 0) for row in rows)
-        for key in cls._COUNT_FIELDS:
-            result[key] = sum(int(row.get(key, 0) or 0) for row in rows)
-        return result
 
     @staticmethod
     def _legacy_cycle_code(code: str) -> str:
@@ -436,10 +459,12 @@ class RecordService:
         result = dict(values)
         result["target_progress"] = self.formula_service.calculate(FORMULA_TARGET_COMPLETION_RATE, result)
         result["daily_signing_rate"] = self.formula_service.calculate(FORMULA_DAILY_SIGN_RATE, result)
-        result["daily_quality_visit_rate"] = self.formula_service.calculate(FORMULA_QUALITY_VISIT_RATE, result)
-        result["daily_approval_rate"] = self.formula_service.calculate(FORMULA_APPROVAL_RATE, result)
-        result["daily_sales_conversion_rate"] = self.formula_service.calculate(FORMULA_SALES_CONVERSION_RATE, result)
-        result["warrant_conversion_rate"] = self.formula_service.calculate(FORMULA_WARRANT_CONVERSION_RATE, result)
+        result["daily_quality_visit_rate"] = self.formula_service.calculate(FORMULA_DAILY_QUALITY_VISIT_RATE, result)
+        result["daily_approval_rate"] = self.formula_service.calculate(FORMULA_DAILY_APPROVAL_RATE, result)
+        result["daily_sales_conversion_rate"] = self.formula_service.calculate(FORMULA_DAILY_SALES_CONVERSION_RATE, result)
+        daily_warrant = self.formula_service.calculate(FORMULA_DAILY_WARRANT_CONVERSION_RATE, result)
+        result["daily_warrant_conversion_rate"] = daily_warrant
+        result["warrant_conversion_rate"] = daily_warrant
         return result
 
     def _query_formula_values(self, values: dict[str, Any], cross_cycle: bool) -> dict[str, Any]:
@@ -619,6 +644,7 @@ class RecordService:
         rows: list[dict[str, Any]],
         source_type: str = "local",
         source_file: str | None = None,
+        allow_all_fields: bool = False,
     ) -> tuple[bool, str, dict[str, int]]:
         team = self.team_repo.get_by_id(team_id)
         if team is None:
@@ -643,6 +669,7 @@ class RecordService:
                         now=now,
                         source_type=source_type,
                         source_file=source_file,
+                        allow_all_fields=allow_all_fields,
                     )
                     if result == "inserted":
                         inserted += 1
@@ -676,6 +703,7 @@ class RecordService:
         now: str,
         source_type: str,
         source_file: str | None,
+        allow_all_fields: bool = False,
     ) -> str:
         account_manager_id = safe_int(row.get("account_manager_id"))
         if account_manager_id <= 0:
@@ -691,8 +719,15 @@ class RecordService:
             account_manager_id,
             conn=conn,
         )
-        entry_values = self._normalize_entry_values(row, apply_defaults_for_missing=existing is None)
-        fixed_values, dynamic_values = self._split_storage_values(entry_values)
+        entry_values = self._normalize_entry_values(
+            row,
+            apply_defaults_for_missing=existing is None,
+            allow_all_fields=allow_all_fields,
+        )
+        fixed_values, dynamic_values = self._split_storage_values(
+            entry_values,
+            allow_all_fields=allow_all_fields,
+        )
         metrics_for_hash = self._effective_fixed_metric_values(existing, fixed_values, entry_values)
         if "remark" in entry_values:
             remark = str(entry_values["remark"] or "").strip()
@@ -729,7 +764,7 @@ class RecordService:
 
         if existing:
             next_hash = self.build_record_hash(payload)
-            dynamic_changed = self._dynamic_values_changed(int(existing["id"]), dynamic_values)
+            dynamic_changed = self._dynamic_values_changed(int(existing["id"]), dynamic_values, conn=conn)
             if str(existing.get("record_hash", "")) == next_hash and not dynamic_changed:
                 return "skipped"
 
@@ -791,9 +826,6 @@ class RecordService:
             account_manager_id=account_manager_id,
         )
 
-    def get_day_records(self, team_id: int, record_date: str) -> list[dict[str, Any]]:
-        return self.query_records(record_date, record_date, team_id=team_id)
-
     def has_team_day_data(self, team_id: int, record_date: str) -> bool:
         return len(self.record_repo.list_team_day_records(team_id, record_date)) > 0
 
@@ -851,35 +883,11 @@ class RecordService:
         cycle = self.settlement_cycle_service.cycle_for_date(parse_date(record_date))
         return self.settlement_cycle_service.cycle_week_segments(cycle)
 
-    def group_by_account_manager(self, rows: list[dict[str, Any]], team_target_map: dict[int, float] | None = None) -> list[dict[str, Any]]:
-        grouped: dict[int, dict[str, Any]] = {}
-        for row in rows:
-            manager_id = int(row.get("account_manager_id", 0) or 0)
-            item = grouped.setdefault(
-                manager_id,
-                {
-                    "group_name": row.get("account_manager_name_snapshot", ""),
-                    "account_manager_id": manager_id,
-                    "rows": [],
-                },
-            )
-            item["rows"].append(row)
-
-        result: list[dict[str, Any]] = []
-        for manager_id, item in grouped.items():
-            target = 0.0
-            if team_target_map:
-                target = float(team_target_map.get(manager_id, 0.0))
-            agg = self._aggregate(item["rows"], team_target=target, include_progress=True)
-            result.append({"group_name": item["group_name"], **agg})
-
-        result.sort(key=lambda x: str(x.get("group_name", "")))
-        return result
-
     def get_preview_rows(self, team_id: int, record_date: str) -> list[dict[str, Any]]:
         """今日展示：一人一行，包含当日值与截至当日的周期累计。"""
         day = parse_date(record_date)
         cycle = self.settlement_cycle_service.cycle_for_date(day)
+        cycle_rule_key = self.settlement_cycle_service.rule_key_for_date(day)
 
         members = self.account_manager_repo.list_by_team(team_id)
         today_rows = self.record_repo.list_team_day_records(team_id, record_date)
@@ -904,7 +912,7 @@ class RecordService:
             today_row = today_map.get(manager_id, {})
             cumulative = self._aggregate_daily_metric_totals(cumulative_grouped.get(manager_id, []))
 
-            cycle_target = self._manager_target(team_id, manager_id, cycle.code)
+            cycle_target = self._manager_target(team_id, manager_id, cycle.code, cycle_rule_key)
             daily_visit = int(today_row.get("visit_count_daily", 0) or 0)
             daily_invalid = int(today_row.get("invalid_visit_count_daily", 0) or 0)
             daily_signing = int(today_row.get("signing_count_daily", 0) or 0)
@@ -1089,8 +1097,10 @@ class RecordService:
                 "intention": int(totals.get("intention_daily", 0) or 0),
                 "wechat_count": int(totals.get("wechat_count_daily", 0) or 0),
                 "visit_count": visit,
+                "visit_count_cumulative": visit,
                 "invitation_cumulative": visit,
                 "invalid_visit_count": invalid_visit,
+                "invalid_visit_count_cumulative": invalid_visit,
                 "four_star_customer_count": four_star_customer,
                 "five_star_customer_count": five_star_customer,
                 "signing_count": signing,
@@ -1098,7 +1108,9 @@ class RecordService:
                 "quality_visit_count": quality_visit,
                 "quality_visit_count_cumulative": quality_visit,
                 "approval_customer_count": approval,
+                "approval_customer_count_cumulative": approval,
                 "repayment_customer_count": repayment_customer,
+                "repayment_customer_count_cumulative": repayment_customer,
                 "debt_case_submit_count": int(totals.get("debt_case_submit_count_daily", 0) or 0),
                 "debt_case_repayment_count": int(totals.get("debt_case_repayment_count_daily", 0) or 0),
                 "debt_case_repayment_amount": float(totals.get("debt_case_repayment_amount_daily", 0) or 0),

@@ -104,37 +104,44 @@ class DisplayFieldConfigService:
                     ).fetchall()
                 }
                 result = []
-                for index, field_key in enumerate(field_keys, start=1):
+                seen_keys = set()
+                for field_key in field_keys:
+                    if field_key in seen_keys:
+                        continue
                     row = rows_by_key.get(field_key)
                     if row is None:
                         self.logger.warning("模板字段不存在或已停用 template=%s field=%s，已跳过", template_key, field_key)
                         continue
-                    row["display_order"] = index
-                    result.append(row)
+                    seen_keys.add(field_key)
+                    copied = dict(row)
+                    copied["display_order"] = len(result) + 1
+                    result.append(copied)
                 return result
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("读取模板字段配置失败 template=%s，回退默认配置: %s", template_key, exc)
             return []
 
     @staticmethod
-    def _field_keys_from_template_payload(payload: Dict[str, Any]) -> List[str]:
-        field_keys = payload.get("field_keys", [])
-        if isinstance(field_keys, list):
-            return [str(item) for item in field_keys if str(item).strip()]
+    def _field_keys_from_template_payload(payload: Any) -> List[str]:
+        if not isinstance(payload, dict):
+            return []
+        field_keys = payload.get("field_keys")
+        if isinstance(field_keys, list) and field_keys:
+            return [str(item).strip() for item in field_keys if str(item).strip()]
 
-        metric_field_keys = payload.get("metric_field_keys", [])
-        if isinstance(metric_field_keys, list):
-            return [str(item) for item in metric_field_keys if str(item).strip()]
+        metric_field_keys = payload.get("metric_field_keys")
+        if isinstance(metric_field_keys, list) and metric_field_keys:
+            return [str(item).strip() for item in metric_field_keys if str(item).strip()]
 
-        sections = payload.get("sections", [])
+        sections = payload.get("sections")
         if isinstance(sections, list):
             result = []
             for section in sections:
                 if not isinstance(section, dict):
                     continue
-                section_keys = section.get("field_keys", [])
+                section_keys = section.get("field_keys")
                 if isinstance(section_keys, list):
-                    result.extend(str(item) for item in section_keys if str(item).strip())
+                    result.extend(str(item).strip() for item in section_keys if str(item).strip())
             return result
         return []
 

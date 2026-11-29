@@ -8,17 +8,28 @@
 
 from typing import Any
 
-from PySide2.QtCore import QByteArray, QDate, QDateTime, QEvent, QModelIndex, QObject, QRect, Qt, QTimer, Signal, Slot  # type: ignore
-from PySide2.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap  # type: ignore
+from PySide2.QtCore import (  # type: ignore
+    Property, QAbstractAnimation, QByteArray, QDate, QDateTime, QEasingCurve, QElapsedTimer,
+    QEvent, QEventLoop, QModelIndex, QObject, QParallelAnimationGroup, QPersistentModelIndex,
+    QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSequentialAnimationGroup,
+    QSize, Qt, QTimer, QVariantAnimation, Signal, Slot,
+)
+from PySide2.QtGui import (  # type: ignore
+    QBrush, QColor, QCursor, QFont, QFontDatabase, QFontMetrics, QIcon, QImage, QKeySequence,
+    QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QTextCharFormat,
+)
 from PySide2.QtWidgets import (  # type: ignore
     QAction,
+    QAbstractItemView,
     QApplication,
+    QCalendarWidget,
     QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
     QFileDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -30,28 +41,58 @@ from PySide2.QtWidgets import (  # type: ignore
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QButtonGroup,
     QPushButton,
+    QProgressBar,
     QRadioButton,
     QScrollArea,
     QShortcut,
     QSizePolicy,
     QSpinBox,
     QStatusBar,
+    QStyle,
+    QStyleOptionViewItem,
     QStyledItemDelegate,
     QSplitter,
+    QStackedWidget,
+    QTabBar,
     QTabWidget,
     QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
+try:
+    import shiboken2  # type: ignore
+except Exception:  # noqa: BLE001
+    shiboken2 = None
+
 QT_BINDING = "PySide2"
+
+
+def is_qt_valid(obj: Any) -> bool:
+    """安全判断 PySide2 底层 C++ 对象是否仍有效。"""
+    if obj is None:
+        return False
+    if shiboken2 is not None:
+        try:
+            return bool(shiboken2.isValid(obj))
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        _ = obj.objectName()
+        return True
+    except RuntimeError:
+        return False
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def app_exec(app: QApplication) -> int:
@@ -74,6 +115,13 @@ def qt_enum_value(value: Any) -> int:
 
 
 __all__ = [
+    "Property", "QAbstractAnimation", "QEasingCurve", "QElapsedTimer", "QEventLoop",
+    "QParallelAnimationGroup", "QPersistentModelIndex", "QPoint", "QPointF",
+    "QPropertyAnimation", "QRectF", "QSequentialAnimationGroup", "QSize", "QVariantAnimation",
+    "QBrush", "QCursor", "QFontDatabase", "QLinearGradient", "QPainterPath", "QPalette",
+    "QGraphicsOpacityEffect", "QMenu", "QProgressBar", "QStackedWidget", "QStyle",
+    "QStyleOptionViewItem", "QTabBar", "QToolTip", "QAbstractItemView",
+    "QCalendarWidget", "QTextCharFormat",
     "QT_BINDING",
     "Qt",
     "Signal",
@@ -135,5 +183,6 @@ __all__ = [
     "QWidget",
     "app_exec",
     "dialog_exec",
+    "is_qt_valid",
     "qt_enum_value",
 ]

@@ -66,7 +66,7 @@ PREVIEW_TABLE_FIELD_KEYS: Tuple[str, ...] = (
     "daily_approval_rate",
     "repayment_customer_count_daily",
     "daily_sales_conversion_rate",
-    "warrant_conversion_rate",
+    "daily_warrant_conversion_rate",
     "debt_case_submit_count_daily",
     "debt_case_repayment_count_daily",
     "debt_case_repayment_amount_daily",

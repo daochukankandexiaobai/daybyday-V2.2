@@ -38,6 +38,7 @@ class AdminTeamService:
         members: list[dict[str, Any]],
         operator: str,
         settlement_cycle_rule_key: str = "",
+        sync_cycle_targets: bool = True,
     ) -> tuple[bool, str, int | None]:
         before = None
         if team_id:
@@ -59,6 +60,7 @@ class AdminTeamService:
             settlement_cycle_code=settlement_cycle_code,
             members=members,
             settlement_cycle_rule_key=settlement_cycle_rule_key,
+            sync_cycle_targets=sync_cycle_targets,
         )
         if not ok or not saved_team_id:
             return ok, message, saved_team_id
@@ -156,9 +158,6 @@ class AdminTeamService:
             note=note or "管理员恢复团队",
         )
         return True, "团队已恢复启用"
-
-    def hard_delete_team(self, team_id: int, operator: str, note: str = "") -> tuple[bool, str]:
-        return False, "当前版本不支持物理删除团队，请使用归档停用"
 
     def delete_team_safely(self, team_id: int, operator: str) -> tuple[bool, str, str]:
         inspect = self.inspect_delete_team(team_id)

@@ -8,13 +8,7 @@ from pathlib import Path
 from types import TracebackType
 
 from app.utils.qt_compat import QApplication, QMessageBox
-from app.utils.paths import app_data_dir
-
-
-def _logs_dir() -> Path:
-    log_dir = app_data_dir("logs")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir
+from app.utils.paths import ensure_app_data_dir
 
 
 def _write_exception_log(
@@ -25,7 +19,7 @@ def _write_exception_log(
 ) -> Path:
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     date_part = datetime.now().strftime("%Y%m%d")
-    log_path = _logs_dir() / f"error_{date_part}.log"
+    log_path = ensure_app_data_dir("logs") / f"error_{date_part}.log"
 
     detail = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
     content = (

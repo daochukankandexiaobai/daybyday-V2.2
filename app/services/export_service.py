@@ -3,6 +3,7 @@
 import uuid
 from datetime import datetime
 
+from app import APP_VERSION
 from app.config.field_rules import CONFIGURED_JSON_EXPORT_FIELD_KEYS
 from app.fields.display_config_service import DisplayFieldConfigService
 from app.fields.registry import PAGE_JSON_EXPORT
@@ -71,12 +72,12 @@ class ExportService:
 
         export_id = str(uuid.uuid4())
         template_version = self.template_service.get_active_template_version()
-        app_version = self.settings_service.get("app_version", "1.0.0")
 
         start_date = dataset["start_date"]
         end_date = dataset["end_date"]
-        cycle = self.settlement_cycle_service.cycle_for_date(parse_date(base_date))
-        cycle_code = self.settlement_cycle_service.cycle_display_code(record_date=base_date)
+        ref_date = parse_date(start_date)
+        cycle = self.settlement_cycle_service.cycle_for_date(ref_date)
+        cycle_code = self.settlement_cycle_service.cycle_display_code(record_date=start_date)
         cycle_tag = self._build_filename_cycle_tag(dataset.get("cycle_codes", []), cycle_code)
         alert_payload = self._build_alert_payload(
             mode=mode,
@@ -90,7 +91,7 @@ class ExportService:
         payload = {
             "metadata": {
                 "app_name": "TeamReportApp",
-                "app_version": app_version,
+                "app_version": APP_VERSION,
                 "template_version": template_version,
             },
             "export_info": {
@@ -201,96 +202,14 @@ class ExportService:
     ) -> dict:
         if self.target_alert_service is None or self.star_customer_alert_service is None:
             return {"alert_summary": {}, "alert_extensions": []}
-
-        grouped_rows = self._group_rows_for_alert_export(rows)
-        if not grouped_rows:
-            return {"alert_summary": {}, "alert_extensions": []}
-
-        period_type = self._alert_period_type(mode, start_date, end_date, cross_cycle)
-        target_alerts = {}
-        if period_type:
-            target_alerts = self.target_alert_service.get_query_alerts(
-                period_type=period_type,
-                start_date=start_date,
-                end_date=end_date,
-                rows=grouped_rows,
-            )
-
-        star_alerts = self._star_alerts_for_rows(grouped_rows, start_date, end_date)
-        return {
-            "alert_summary": self.target_alert_service.summarize_alerts(target_alerts, star_alerts),
-            "alert_extensions": self.target_alert_service.build_alert_extension_rows(
-                grouped_rows,
-                target_alerts,
-                star_alerts,
-            ),
-        }
-
-    @staticmethod
-    def _group_rows_for_alert_export(rows: list[dict]) -> list[dict]:
-        grouped: dict[tuple[int, int], dict] = {}
-        for row in rows:
-            team_id = int(row.get("team_id", 0) or 0)
-            manager_id = int(row.get("account_manager_id", 0) or 0)
-            if team_id <= 0 or manager_id <= 0:
-                continue
-            key = (team_id, manager_id)
-            item = grouped.setdefault(
-                key,
-                {
-                    "team_id": team_id,
-                    "team_name": row.get("team_name_snapshot", ""),
-                    "account_manager_id": manager_id,
-                    "account_manager_name": row.get("account_manager_name_snapshot", ""),
-                    "visit_count": 0,
-                    "quality_visit_count": 0,
-                    "repayment_amount": 0.0,
-                },
-            )
-            item["visit_count"] += int(row.get("visit_count_daily", 0) or 0)
-            item["quality_visit_count"] += int(row.get("quality_visit_count_daily", 0) or 0)
-            item["repayment_amount"] += float(row.get("repayment_amount_daily", 0) or 0)
-        return sorted(grouped.values(), key=lambda item: (str(item.get("team_name", "")), str(item.get("account_manager_name", ""))))
-
-    def _alert_period_type(self, mode: str, start_date: str, end_date: str, cross_cycle: bool) -> str:
-        if cross_cycle:
-            return ""
-
-        normalized = str(mode or "").strip()
-        if normalized in {"某日", "某天", "日报", "day", "daily"}:
-            return "day"
-        if normalized in {"周报", "某周", "week", "weekly"}:
-            return "week"
-        if normalized in {"月报", "某月", "month", "monthly"}:
-            return "cycle"
-        if start_date == end_date:
-            return "day"
-
-        start_obj = parse_date(start_date)
-        week = self.settlement_cycle_service.cycle_week_for_date(start_obj)
-        if str(week.get("week_start", "")) == start_date and str(week.get("week_end", "")) == end_date:
-            return "week"
-
-        cycle = self.settlement_cycle_service.cycle_for_date(start_obj)
-        if cycle.start.isoformat() == start_date and cycle.end_inclusive.isoformat() == end_date:
-            return "cycle"
-        return ""
-
-    def _star_alerts_for_rows(self, rows: list[dict], start_date: str, end_date: str) -> dict[str, dict]:
-        result: dict[str, dict] = {}
-        for row in rows:
-            team_id = int(row.get("team_id", 0) or 0)
-            manager_id = int(row.get("account_manager_id", 0) or 0)
-            if team_id <= 0 or manager_id <= 0:
-                continue
-            row_key = self.target_alert_service.row_key(team_id, manager_id)
-            result[row_key] = self.star_customer_alert_service.get_star_alert_status_for_range(
-                team_id=team_id,
-                account_manager_id=manager_id,
-                start_date=start_date,
-                end_date=end_date,
-            )
-        return result
+        return self.target_alert_service.build_alert_bundle_for_rows(
+            rows=rows,
+            start_date=start_date,
+            end_date=end_date,
+            cross_cycle=cross_cycle,
+            star_customer_alert_service=self.star_customer_alert_service,
+            mode=mode,
+        )
 
     def _json_export_field_definitions(self) -> list[dict]:
         rows = self.display_config_service.get_page_fields_with_fallback_keys(

@@ -396,7 +396,8 @@ class SettlementCycleService:
                 mapping[incoming_key] = local_key
                 continue
 
-            if has_local_business_data and latest_business_date and effective_from <= latest_business_date:
+            cutoff_date = latest_business_date or date.today().isoformat()
+            if has_local_business_data and effective_from <= cutoff_date:
                 mapping[incoming_key] = self.rule_key_for_date(parse_date(effective_from))
                 continue
 
@@ -424,12 +425,214 @@ class SettlementCycleService:
         before = self.get_rule_status()
         if before["is_locked"]:
             return True, "结算周期规则已锁定", before
-        if not self.rule_repo.lock_active_rule(str(operator or "admin"), now_iso()):
+        if not self.rule_repo.lock_active_rule(
+            str(operator or "admin"),
+            now_iso(),
+            rule_key=str(before.get("rule_key", "") or ""),
+        ):
             return False, "结算周期规则锁定失败", before
         self.clear_cache()
         after = self.get_rule_status()
         self._log("lock_settlement_cycle_rule", operator, before, after, "确认并锁定结算周期规则")
         return True, "结算周期规则已确认并锁定", after
+
+    def list_rule_records(self, keyword: str = "") -> List[Dict[str, Any]]:
+        """List all active settlement cycle rules with edit/delete eligibility metadata."""
+        rows = self._rule_rows(refresh=True)
+        if not rows:
+            return []
+        earliest_id = int(rows[0].get("id", 0) or 0)
+        today_str = date.today().isoformat()
+        current_row = self._row_for_date(date.today(), refresh=False)
+        current_id = int(current_row.get("id", 0) or 0)
+        latest_business_date = self.rule_repo.latest_business_date()
+        has_business_data = self.rule_repo.has_business_data()
+        query = str(keyword or "").strip().casefold()
+
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            rule_id = int(row.get("id", 0) or 0)
+            rule_key = str(row.get("rule_key", "") or "")
+            eff = str(row.get("effective_from", "") or "")
+            rule_obj = self._rule_from_row(row)
+            label = settlement_cycle_rule_label(rule_obj)
+            is_locked = bool(int(row.get("is_locked", 0) or 0))
+            is_baseline = rule_id == earliest_id
+            is_current = rule_id == current_id
+            refs = self.rule_repo.count_rule_references(rule_key)
+            ref_total = sum(int(v or 0) for v in refs.values())
+
+            is_future_unreferenced = (
+                not is_baseline
+                and ref_total == 0
+                and (not latest_business_date or eff > latest_business_date)
+                and eff > today_str
+            )
+            # Also allow editing/deleting scheduled rules whose effective_from > latest_business_date even if today == eff when no data uses it
+            is_future_safe = (
+                not is_baseline
+                and ref_total == 0
+                and (not latest_business_date or eff > latest_business_date)
+            )
+
+            can_edit = (
+                (is_baseline and not has_business_data and not is_locked and len(rows) == 1)
+                or is_future_safe
+            )
+            can_delete = len(rows) > 1 and is_future_safe
+
+            if is_baseline:
+                if is_locked:
+                    status_text = "基线规则（已锁定）"
+                elif has_business_data:
+                    status_text = "基线规则（数据保护）"
+                elif len(rows) > 1:
+                    status_text = "基线规则（已有后续排期）"
+                else:
+                    status_text = "初始规则（待确认，可编辑）"
+            elif is_future_unreferenced:
+                status_text = "未来排期（可编辑/删除）"
+            elif is_future_safe:
+                status_text = "未关联数据（可编辑/删除）"
+            elif is_current:
+                status_text = "当前生效（历史保护）"
+            else:
+                status_text = "已生效历史规则（受保护）"
+
+            record = {
+                "id": rule_id,
+                "rule_key": rule_key,
+                "rule_mode": rule_obj.mode,
+                "start_day": int(rule_obj.start_day),
+                "effective_from": eff,
+                "is_locked": is_locked,
+                "is_baseline": is_baseline,
+                "is_current": is_current,
+                "label": label,
+                "reference_count": ref_total,
+                "reference_detail": refs,
+                "can_edit": can_edit,
+                "can_delete": can_delete,
+                "status_text": status_text,
+                "updated_at": str(row.get("updated_at", "") or ""),
+                "updated_by": str(row.get("updated_by", "") or ""),
+            }
+            if query:
+                haystack = " ".join(
+                    [eff, label, rule_key, status_text, record["updated_by"]]
+                ).casefold()
+                if query not in haystack:
+                    continue
+            result.append(record)
+        return result
+
+    def update_rule_by_id(
+        self,
+        rule_id: int,
+        rule_mode: str,
+        start_day: int,
+        effective_from: str,
+        operator: str = "admin",
+    ) -> tuple[bool, str, Dict[str, Any]]:
+        before = self.get_rule_status()
+        target = self.rule_repo.get_rule_by_id(rule_id)
+        if target is None:
+            return False, "未找到指定的结算周期规则", before
+
+        rows = self._rule_rows(refresh=True)
+        earliest_id = int(rows[0].get("id", 0) or 0) if rows else 0
+        if int(rule_id) == earliest_id:
+            return self.update_initial_rule(rule_mode=rule_mode, start_day=start_day, operator=operator)
+
+        refs = self.rule_repo.count_rule_references(str(target.get("rule_key", "") or ""))
+        if sum(refs.values()) > 0:
+            return False, "该规则已关联历史业务数据，不能修改", before
+
+        latest_business_date = self.rule_repo.latest_business_date()
+        old_effective = str(target.get("effective_from", "") or "")
+        if latest_business_date and old_effective <= latest_business_date:
+            return False, "该规则已进入历史业务数据时间范围，不能修改", before
+
+        try:
+            effective_date = parse_date(str(effective_from or "").strip())
+            candidate = normalize_settlement_cycle_rule({"rule_mode": rule_mode, "start_day": start_day})
+        except ValueError:
+            return False, "请填写有效的生效日期和周期起始日（1~28日）", before
+
+        if candidate.mode not in {CYCLE_MODE_CALENDAR_MONTH, CYCLE_MODE_FIXED_START_DAY}:
+            return False, "仅支持自然月或自定义固定起始日", before
+        if effective_date.day != candidate.start_day:
+            return False, "生效日期必须正好是新周期的起始日（每月{}日）".format(candidate.start_day), before
+
+        earliest_eff = str(rows[0].get("effective_from", "") or "") if rows else "1900-01-01"
+        if effective_date.isoformat() <= earliest_eff:
+            return False, "生效日期必须晚于基线规则生效日期", before
+        if latest_business_date and effective_date.isoformat() <= latest_business_date:
+            return False, "生效日期必须晚于已保存业务数据的最后日期（{}）".format(latest_business_date), before
+
+        updated = self.rule_repo.update_scheduled_rule(
+            rule_id=int(rule_id),
+            rule_mode=candidate.mode,
+            start_day=candidate.start_day,
+            effective_from=effective_date.isoformat(),
+            operator=str(operator or "admin"),
+            now=now_iso(),
+        )
+        if not updated:
+            return False, "修改失败：该生效日期已存在其他规则", before
+
+        self.clear_cache()
+        after = self.get_rule_status()
+        self._log(
+            "update_settlement_cycle_rule",
+            operator,
+            {"target": target, "status": before},
+            {"rule_id": rule_id, "effective_from": effective_date.isoformat(), "rule_mode": candidate.mode, "start_day": candidate.start_day},
+            "修改排期结算周期规则",
+        )
+        return True, "结算周期规则已修改", after
+
+    def delete_rule_by_id(
+        self,
+        rule_id: int,
+        operator: str = "admin",
+    ) -> tuple[bool, str, Dict[str, Any]]:
+        before = self.get_rule_status()
+        target = self.rule_repo.get_rule_by_id(rule_id)
+        if target is None:
+            return False, "未找到指定的结算周期规则", before
+
+        rows = self._rule_rows(refresh=True)
+        if len(rows) <= 1:
+            return False, "系统至少需要保留一条结算周期规则，不能删除", before
+
+        earliest_id = int(rows[0].get("id", 0) or 0)
+        if int(rule_id) == earliest_id:
+            return False, "基线规则受保护，不能删除", before
+
+        refs = self.rule_repo.count_rule_references(str(target.get("rule_key", "") or ""))
+        if sum(refs.values()) > 0:
+            return False, "该规则已关联历史日报或目标数据，不能删除", before
+
+        latest_business_date = self.rule_repo.latest_business_date()
+        old_effective = str(target.get("effective_from", "") or "")
+        if latest_business_date and old_effective <= latest_business_date:
+            return False, "该规则生效日期不晚于已有业务数据最后日期（{}），不能删除".format(latest_business_date), before
+
+        deleted = self.rule_repo.delete_rule_by_id(int(rule_id))
+        if not deleted:
+            return False, "删除结算周期规则失败", before
+
+        self.clear_cache()
+        after = self.get_rule_status()
+        self._log(
+            "delete_settlement_cycle_rule",
+            operator,
+            {"deleted": target, "status": before},
+            after,
+            "删除未生效结算周期规则",
+        )
+        return True, "结算周期规则已删除", after
 
     def _make_rule_key(self, rule: SettlementCycleRule, effective_date: date) -> str:
         mode_name = "calendar" if rule.mode == CYCLE_MODE_CALENDAR_MONTH else "fixed"

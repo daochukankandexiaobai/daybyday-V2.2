@@ -1,5 +1,7 @@
 ﻿from __future__ import annotations
 
+from app.ui.ui_helpers import batch_table_update, fit_table_columns
+from app.ui.widgets.toast import show_window_toast
 from app.utils.qt_compat import Signal
 from app.utils.qt_compat import (
     QGroupBox,
@@ -30,8 +32,11 @@ class TemplateTab(QWidget):
 
         top_btns = QHBoxLayout()
         self.create_btn = QPushButton("新建模板")
+        self.create_btn.setProperty("buttonRole", "secondary")
         self.activate_btn = QPushButton("设为当前模板")
+        self.activate_btn.setProperty("buttonRole", "primary")
         self.reload_btn = QPushButton("刷新")
+        self.reload_btn.setProperty("buttonRole", "secondary")
         top_btns.addWidget(self.create_btn)
         top_btns.addWidget(self.activate_btn)
         top_btns.addWidget(self.reload_btn)
@@ -40,7 +45,7 @@ class TemplateTab(QWidget):
         root.addLayout(top_btns)
 
         self.templates_table = QTableWidget(0, 5)
-        self.templates_table.setHorizontalHeaderLabels(["ID", "模板名称", "模板版本", "是否激活", "创建时间"])
+        self.templates_table.setHorizontalHeaderLabels(["模板编号", "模板名称", "模板版本", "是否激活", "创建时间"])
         self.templates_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.templates_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.templates_table.setAlternatingRowColors(True)
@@ -50,15 +55,19 @@ class TemplateTab(QWidget):
 
         field_btns = QHBoxLayout()
         self.add_field_btn = QPushButton("新增字段")
+        self.add_field_btn.setProperty("buttonRole", "secondary")
         self.remove_field_btn = QPushButton("删除字段")
+        self.remove_field_btn.setProperty("buttonRole", "danger")
         self.save_fields_btn = QPushButton("保存字段")
+        self.save_fields_btn.setProperty("buttonRole", "primary")
         field_btns.addWidget(self.add_field_btn)
         field_btns.addWidget(self.remove_field_btn)
         field_btns.addWidget(self.save_fields_btn)
         field_btns.addStretch()
 
         self.fields_table = QTableWidget(0, 5)
-        self.fields_table.setHorizontalHeaderLabels(["field_key", "field_label", "field_type", "is_required(0/1)", "display_order"])
+        self.fields_table.setHorizontalHeaderLabels(["字段键", "显示名称", "字段类型", "是否必填", "排序"])
+        self.fields_table.horizontalHeaderItem(3).setToolTip("1 表示必填，0 表示可选")
         self.fields_table.setAlternatingRowColors(True)
 
         field_layout.addLayout(field_btns)
@@ -79,22 +88,26 @@ class TemplateTab(QWidget):
 
     def reload_templates(self) -> None:
         rows = self.template_service.list_templates()
+        with batch_table_update(self.templates_table):
+            self._fill_templates(rows)
+            if rows:
+                self.templates_table.selectRow(0)
+        self.on_template_selected()
+
+    def _fill_templates(self, rows) -> None:
         self.templates_table.setRowCount(len(rows))
         for row_idx, row in enumerate(rows):
             values = [
-                str(row.get("id", "")),
-                row.get("template_name", ""),
-                row.get("template_version", ""),
-                "是" if int(row.get("is_active", 0)) == 1 else "否",
-                row.get("created_at", ""),
+                str(row.get("id", "") if row.get("id") is not None else ""),
+                str(row.get("template_name") or ""),
+                str(row.get("template_version") or ""),
+                "是" if int(row.get("is_active") or 0) == 1 else "否",
+                str(row.get("created_at") or ""),
             ]
             for col_idx, value in enumerate(values):
                 self.templates_table.setItem(row_idx, col_idx, QTableWidgetItem(value))
 
-        self.templates_table.resizeColumnsToContents()
-        if rows:
-            self.templates_table.selectRow(0)
-            self.on_template_selected()
+        fit_table_columns(self.templates_table, min_width=92, max_width=260, padding=28)
 
     def on_template_selected(self) -> None:
         selected = self.templates_table.selectedItems()
@@ -110,19 +123,27 @@ class TemplateTab(QWidget):
 
         self.current_template_id = int(item.text())
         fields = self.template_service.get_fields(self.current_template_id)
+        with batch_table_update(self.fields_table):
+            self._fill_fields(fields)
+
+    def _fill_fields(self, fields) -> None:
         self.fields_table.setRowCount(len(fields))
         for row_idx, field in enumerate(fields):
             values = [
-                field.get("field_key", ""),
-                field.get("field_label", ""),
-                field.get("field_type", "text"),
-                str(int(field.get("is_required", 0))),
-                str(int(field.get("display_order", row_idx + 1))),
+                str(field.get("field_key") or ""),
+                str(field.get("field_label") or ""),
+                str(field.get("field_type") or "text"),
+                str(int(field.get("is_required") or 0)),
+                str(int(field.get("display_order") if field.get("display_order") is not None else row_idx + 1)),
             ]
             for col_idx, value in enumerate(values):
                 self.fields_table.setItem(row_idx, col_idx, QTableWidgetItem(value))
 
-        self.fields_table.resizeColumnsToContents()
+        fit_table_columns(self.fields_table, min_width=92, max_width=260, padding=28)
+
+    def apply_view_scale(self, _factor: float) -> None:
+        fit_table_columns(self.templates_table, min_width=92, max_width=260, padding=28)
+        fit_table_columns(self.fields_table, min_width=92, max_width=260, padding=28)
 
     def on_create_template(self) -> None:
         name, ok = QInputDialog.getText(self, "新建模板", "模板名称")
@@ -147,7 +168,7 @@ class TemplateTab(QWidget):
             make_active=make_active,
         )
         if success:
-            QMessageBox.information(self, "提示", message)
+            show_window_toast(self, message, "success")
             self.reload_templates()
             if make_active:
                 self.template_changed.emit()
@@ -161,7 +182,7 @@ class TemplateTab(QWidget):
 
         success, message = self.template_service.set_active_template(self.current_template_id)
         if success:
-            QMessageBox.information(self, "提示", message)
+            show_window_toast(self, message, "success")
             self.reload_templates()
             self.template_changed.emit()
         else:
@@ -195,17 +216,17 @@ class TemplateTab(QWidget):
             display_order = (self.fields_table.item(row, 4).text() if self.fields_table.item(row, 4) else str(row + 1)).strip()
 
             if not field_key or not field_label:
-                QMessageBox.warning(self, "校验失败", f"第{row + 1}行 field_key/field_label 不能为空")
+                QMessageBox.warning(self, "校验失败", f"第{row + 1}行的字段键和显示名称不能为空")
                 return
             if field_type not in valid_types:
-                QMessageBox.warning(self, "校验失败", f"第{row + 1}行 field_type 必须是 text/int/date/textarea")
+                QMessageBox.warning(self, "校验失败", f"第{row + 1}行的字段类型必须是 text、int、date 或 textarea")
                 return
 
             try:
                 required_int = 1 if int(is_required) else 0
                 order_int = int(display_order)
             except ValueError:
-                QMessageBox.warning(self, "校验失败", f"第{row + 1}行 is_required/display_order 格式错误")
+                QMessageBox.warning(self, "校验失败", f"第{row + 1}行的是否必填或排序格式错误")
                 return
 
             fields.append(
@@ -220,7 +241,7 @@ class TemplateTab(QWidget):
 
         success, message = self.template_service.update_template_fields(self.current_template_id, fields)
         if success:
-            QMessageBox.information(self, "提示", message)
+            show_window_toast(self, message, "success")
             self.template_changed.emit()
         else:
             QMessageBox.warning(self, "失败", message)

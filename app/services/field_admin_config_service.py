@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
 import re
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -35,6 +35,7 @@ from app.fields.registry import (
 )
 from app.fields.formula_service import FormulaService
 from app.services.field_config_health_service import FieldConfigHealthService
+from app.utils.date_utils import now_iso
 
 
 FIELD_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -62,10 +63,6 @@ PAGE_KEYS = (
     PAGE_EXCEL_EXPORT,
     PAGE_JSON_EXPORT,
 )
-
-
-def _now_str() -> str:
-    return datetime.now().isoformat(timespec="seconds")
 
 
 class FieldAdminConfigService:
@@ -132,7 +129,7 @@ class FieldAdminConfigService:
             "metadata": {
                 "type": "daybyday_field_config",
                 "version": 1,
-                "exported_at": _now_str(),
+                "exported_at": now_iso(),
             },
             "field_definitions": self.list_fields(include_disabled=True),
             "field_page_visibility": self._list_all_page_visibility(),
@@ -149,7 +146,7 @@ class FieldAdminConfigService:
     def import_field_config_from_json(self, path: str, operator: str = "admin") -> Tuple[bool, str]:
         source = Path(path)
         try:
-            payload = json.loads(source.read_text(encoding="utf-8"))
+            payload = json.loads(source.read_text(encoding="utf-8-sig"))
         except Exception as exc:  # noqa: BLE001
             return False, "字段配置导入读取失败: {}".format(exc)
 
@@ -166,21 +163,23 @@ class FieldAdminConfigService:
             "visibility_count": len(self._list_all_page_visibility()),
             "template_count": len(self.list_templates()),
         }
-        now = _now_str()
+        now = now_iso()
         try:
             with self.db_manager.transaction() as conn:
                 for row in field_rows:
                     if not isinstance(row, dict):
                         continue
-                    normalized = self._normalize_field_payload(row, create=False)
-                    ok, message = self._validate_field_payload(normalized, create=not bool(self.get_field(normalized["field_key"])))
+                    field_key = str(row.get("field_key", "") or "").strip()
+                    existing_raw = conn.execute(
+                        "SELECT * FROM field_definitions WHERE field_key = ?",
+                        (field_key,),
+                    ).fetchone()
+                    existing = dict(existing_raw) if existing_raw is not None else None
+                    is_create = existing is None
+                    normalized = self._normalize_field_payload(row, create=is_create, existing=existing)
+                    ok, message = self._validate_field_payload(normalized, create=is_create, existing=existing)
                     if not ok:
                         raise ValueError("field {} configuration invalid: {}".format(normalized.get("field_key", ""), message))
-                        return False, "字段 {} 配置无效: {}".format(normalized.get("field_key", ""), message)
-                    existing = conn.execute(
-                        "SELECT system_field, storage_type, storage_column FROM field_definitions WHERE field_key = ?",
-                        (normalized["field_key"],),
-                    ).fetchone()
                     system_field = int(row.get("system_field", 0) or 0)
                     storage_type = normalized["storage_type"]
                     storage_column = str(row.get("storage_column", "") or "")
@@ -265,7 +264,9 @@ class FieldAdminConfigService:
                     template_key = str(row.get("template_key", "")).strip()
                     if not template_key:
                         continue
-                    json.loads(str(row.get("config_json", "{}") or "{}"))
+                    parsed_template = json.loads(str(row.get("config_json", "{}") or "{}"))
+                    if not isinstance(parsed_template, dict):
+                        raise ValueError("template {} config_json must be a JSON object".format(template_key))
                     conn.execute(
                         """
                         INSERT INTO view_templates (
@@ -309,7 +310,7 @@ class FieldAdminConfigService:
             "visibility_count": len(self._list_all_page_visibility()),
             "template_count": len(self.list_templates()),
         }
-        now = _now_str()
+        now = now_iso()
         try:
             with self.db_manager.get_connection() as conn:
                 conn.execute("UPDATE field_definitions SET enabled = 0, updated_at = ? WHERE system_field = 0", (now,))
@@ -482,7 +483,7 @@ class FieldAdminConfigService:
         if not ok:
             return False, message
 
-        now = _now_str()
+        now = now_iso()
         with self.db_manager.get_connection() as conn:
             exists = conn.execute(
                 "SELECT id FROM field_definitions WHERE field_key = ?",
@@ -523,6 +524,22 @@ class FieldAdminConfigService:
         self._log("create_field", normalized["field_key"], operator, None, normalized)
         return True, "字段已新增"
 
+    @staticmethod
+    def _is_compatible_data_type_change(old_type: str, new_type: str) -> bool:
+        old_norm = str(old_type or "").strip().lower()
+        new_norm = str(new_type or "").strip().lower()
+        if old_norm == new_norm:
+            return True
+        decimal_types = {DATA_TYPE_AMOUNT, "money", "decimal", DATA_TYPE_PERCENT}
+        text_types = {DATA_TYPE_TEXT, DATA_TYPE_TEXTAREA}
+        if old_norm == DATA_TYPE_INT and new_norm in decimal_types:
+            return True
+        if old_norm in decimal_types and new_norm in decimal_types:
+            return True
+        if old_norm in text_types and new_norm in text_types:
+            return True
+        return False
+
     def update_field(self, field_key: str, payload: Dict[str, Any], operator: str = "admin") -> Tuple[bool, str]:
         existing = self.get_field(field_key)
         if existing is None:
@@ -536,8 +553,25 @@ class FieldAdminConfigService:
         if int(existing.get("system_field", 0) or 0) == 1:
             normalized["data_type"] = str(existing.get("data_type") or normalized["data_type"])
             normalized["storage_type"] = str(existing.get("storage_type") or normalized["storage_type"])
+        else:
+            old_type = str(existing.get("data_type") or "")
+            new_type = str(normalized.get("data_type") or "")
+            if old_type != new_type and not self._is_compatible_data_type_change(old_type, new_type):
+                with self.db_manager.get_connection() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(1) AS c FROM daily_metric_values WHERE field_key = ?",
+                        (str(field_key),),
+                    ).fetchone()
+                    existing_count = int(row["c"] or 0) if row is not None else 0
+                if existing_count > 0:
+                    return (
+                        False,
+                        "该字段已有 {} 条历史数据，不能从 {} 改为不兼容类型 {}".format(
+                            existing_count, old_type, new_type
+                        ),
+                    )
 
-        now = _now_str()
+        now = now_iso()
         with self.db_manager.get_connection() as conn:
             conn.execute(
                 """
@@ -581,7 +615,7 @@ class FieldAdminConfigService:
         existing = self.get_field(field_key)
         if existing is None:
             return False, "字段不存在"
-        now = _now_str()
+        now = now_iso()
         with self.db_manager.get_connection() as conn:
             conn.execute(
                 "UPDATE field_definitions SET enabled = 0, updated_at = ? WHERE field_key = ?",
@@ -641,7 +675,7 @@ class FieldAdminConfigService:
         if field is None:
             return False, "字段不存在"
         before = self.get_field_visibility_map(field_key)
-        now = _now_str()
+        now = now_iso()
         with self.db_manager.get_connection() as conn:
             for page_key, visible in visibility_by_page.items():
                 normalized_page = self._normalize_page_key(page_key)
@@ -699,7 +733,7 @@ class FieldAdminConfigService:
         operator: str = "admin",
     ) -> Tuple[bool, str]:
         normalized_page = self._normalize_page_key(page_key)
-        now = _now_str()
+        now = now_iso()
         normalized_rows = []
         order = 1
         for row in rows:
@@ -754,8 +788,8 @@ class FieldAdminConfigService:
         if not default_rows:
             return False, "该页面没有默认字段配置"
         before = self.list_page_config(normalized_page)
-        now = _now_str()
-        with self.db_manager.get_connection() as conn:
+        now = now_iso()
+        with self.db_manager.transaction() as conn:
             conn.execute("DELETE FROM field_page_visibility WHERE page_key = ?", (normalized_page,))
             for row in default_rows:
                 conn.execute(
@@ -775,7 +809,6 @@ class FieldAdminConfigService:
                         now,
                     ),
                 )
-            conn.commit()
         self._log("restore_page_config", normalized_page, operator, {"rows": before}, {"rows": default_rows})
         return True, "已恢复默认页面配置"
 
@@ -822,13 +855,15 @@ class FieldAdminConfigService:
             payload = json.loads(config_json or "{}")
         except ValueError as exc:
             return False, "模板 JSON 格式错误: {}".format(exc)
+        if not isinstance(payload, dict):
+            return False, "模板 JSON 根节点必须是对象"
 
         ok, message = self._validate_png_template(payload) if str(template.get("page_key")) == PAGE_PNG_TODAY else (True, "")
         if not ok:
             return False, message
 
         normalized_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        now = _now_str()
+        now = now_iso()
         with self.db_manager.get_connection() as conn:
             conn.execute(
                 "UPDATE view_templates SET config_json = ?, updated_at = ? WHERE template_key = ?",
@@ -848,7 +883,7 @@ class FieldAdminConfigService:
         default = default_rows.get(str(template_key))
         if template is None or default is None:
             return False, "模板不存在或没有默认值"
-        now = _now_str()
+        now = now_iso()
         with self.db_manager.get_connection() as conn:
             conn.execute(
                 """
@@ -876,22 +911,64 @@ class FieldAdminConfigService:
     ) -> Dict[str, Any]:
         category = str(payload.get("category") or (existing or {}).get("category") or CATEGORY_RAW_DAILY).strip()
         data_type = str(payload.get("data_type") or (existing or {}).get("data_type") or DATA_TYPE_INT).strip()
-        aggregation = str(payload.get("aggregation") or (existing or {}).get("aggregation") or "sum").strip()
+        default_agg = "sum" if data_type in NUMERIC_TYPES else "none"
+        aggregation = str(payload.get("aggregation") or (existing or {}).get("aggregation") or default_agg).strip()
         field_key = str(payload.get("field_key") or (existing or {}).get("field_key") or "").strip()
-        storage_type = str((existing or {}).get("storage_type") or "").strip()
-        if create or not storage_type:
+
+        is_system = bool(existing and int(existing.get("system_field", 0) or 0) == 1)
+        payload_storage = str(payload.get("storage_type") or "").strip()
+        existing_storage = str((existing or {}).get("storage_type") or "").strip()
+        if is_system and existing_storage:
+            storage_type = existing_storage
+        elif payload_storage in {STORAGE_DYNAMIC_METRIC, STORAGE_COMPUTED, STORAGE_DISPLAY_ONLY, "fixed_column"}:
+            storage_type = payload_storage
+        elif create or not existing_storage or (
+            existing is not None
+            and (
+                category != str(existing.get("category") or "")
+                or aggregation != str(existing.get("aggregation") or "")
+            )
+        ):
             storage_type = self._default_storage_type(category, aggregation)
+        else:
+            storage_type = existing_storage
+
+        if "label" in payload:
+            raw_label = payload.get("label")
+            label = "" if raw_label is None else str(raw_label).strip()
+        else:
+            label = str((existing or {}).get("label") or field_key).strip()
+
+        if "group_key" in payload:
+            raw_group = payload.get("group_key")
+            group_key = "" if raw_group is None else str(raw_group).strip()
+        else:
+            group_key = str((existing or {}).get("group_key") or "process_behavior").strip()
+
+        if "default_value" in payload:
+            raw_default = payload.get("default_value")
+            default_value = "" if raw_default is None else str(raw_default)
+        else:
+            existing_default = (existing or {}).get("default_value", "")
+            default_value = "" if existing_default is None else str(existing_default)
+
+        if "formula_id" in payload:
+            raw_formula = payload.get("formula_id")
+            formula_id = "" if raw_formula is None else str(raw_formula).strip()
+        else:
+            formula_id = str((existing or {}).get("formula_id") or "").strip()
+
         return {
             "field_key": field_key,
-            "label": str(payload.get("label") or (existing or {}).get("label") or field_key).strip(),
+            "label": label,
             "data_type": data_type,
             "category": category,
-            "group_key": str(payload.get("group_key") or (existing or {}).get("group_key") or "process_behavior").strip(),
+            "group_key": group_key,
             "editable": 1 if int(payload.get("editable", (existing or {}).get("editable", 1)) or 0) else 0,
             "required": 1 if int(payload.get("required", (existing or {}).get("required", 0)) or 0) else 0,
-            "default_value": str(payload.get("default_value", (existing or {}).get("default_value", ""))),
+            "default_value": default_value,
             "aggregation": aggregation,
-            "formula_id": str(payload.get("formula_id") or (existing or {}).get("formula_id") or "").strip(),
+            "formula_id": formula_id,
             "enabled": 1 if int(payload.get("enabled", (existing or {}).get("enabled", 1)) or 0) else 0,
             "storage_type": storage_type,
         }
@@ -915,18 +992,23 @@ class FieldAdminConfigService:
             return False, "统计方式不支持"
         if payload["aggregation"] in NUMERIC_AGGREGATIONS and payload["data_type"] not in NUMERIC_TYPES:
             return False, "sum/avg/max/min 只能用于数值字段"
-        if payload["data_type"] == DATA_TYPE_TEXT and payload["category"] == CATEGORY_FORMULA:
-            return False, "文本字段不能作为公式字段"
-        if payload["aggregation"] == "formula":
+        if payload["category"] == CATEGORY_FORMULA and payload["data_type"] not in NUMERIC_TYPES:
+            return False, "非数值字段不能作为公式字段"
+        if payload["category"] == CATEGORY_FORMULA or payload["aggregation"] == "formula":
             formula_id = payload["formula_id"]
             if not formula_id or not self.formula_service.is_formula_known(formula_id):
                 return False, "公式字段只能选择系统内置公式"
         if payload["data_type"] in NUMERIC_TYPES:
-            try:
-                if str(payload["default_value"]).strip():
-                    float(payload["default_value"])
-            except (TypeError, ValueError):
-                return False, "数值字段默认值必须是数字"
+            raw_default = str(payload["default_value"]).strip()
+            if raw_default:
+                try:
+                    number = float(raw_default)
+                except (TypeError, ValueError):
+                    return False, "数值字段默认值必须是数字"
+                if not math.isfinite(number) or number < 0:
+                    return False, "数值字段默认值必须是非负有效数字"
+                if payload["data_type"] == DATA_TYPE_INT and not number.is_integer():
+                    return False, "整数字段默认值必须是整数"
         if existing and int(existing.get("system_field", 0) or 0) == 1:
             if payload["field_key"] != str(existing.get("field_key")):
                 return False, "系统字段编码不可修改"

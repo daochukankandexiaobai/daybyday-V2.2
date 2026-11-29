@@ -1,8 +1,13 @@
 ﻿from __future__ import annotations
 
 from app.ui.layout_profile import LayoutProfile
+from app.ui.primitives import CardFrame, InputGroup, Separator
+from app.ui.tabs.entry_navigation_helper import EntryNavigationHelper
+from app.ui.ui_helpers import batch_table_update, configure_date_edit, create_readonly_target_item
 from app.ui.weekly_target_dialog import WeeklyTargetDialog
+from app.ui.widgets.toast import show_window_toast
 from app.utils.date_utils import settlement_cycle_for_date
+from app.utils.format_utils import format_money_display
 from app.utils.qt_compat import QDate, Qt, Signal, dialog_exec
 from app.utils.qt_compat import (
     QDateEdit,
@@ -32,6 +37,7 @@ from app.utils.validators import validate_non_negative_decimal_input
 class TeamSetupTab(QWidget):
     config_saved = Signal(int)
     team_archived = Signal()
+    targets_saved = Signal()
 
     def __init__(
         self,
@@ -53,6 +59,7 @@ class TeamSetupTab(QWidget):
         self._is_new_team_mode = False
         self._layout_profile: LayoutProfile | None = None
         self._build_ui()
+        self._mark_clean()
         self.reload_teams()
 
     def _build_ui(self) -> None:
@@ -76,7 +83,7 @@ class TeamSetupTab(QWidget):
 
         self.root_layout.addWidget(self.main_splitter, 1)
 
-        self.reload_btn.clicked.connect(self.reload_teams)
+        self.reload_btn.clicked.connect(lambda *_: self.reload_teams())
         self.new_team_btn.clicked.connect(self.on_new_team)
         self.delete_team_btn.clicked.connect(self.on_delete_team)
         self.team_list.currentRowChanged.connect(self.on_team_changed)
@@ -90,6 +97,13 @@ class TeamSetupTab(QWidget):
         self.cycle_base_date.dateChanged.connect(self.refresh_cycle_related)
         self.member_table.itemChanged.connect(self.on_member_table_item_changed)
         self.member_table.itemSelectionChanged.connect(self._refresh_remove_member_button_state)
+        for edit in (self.region_edit, self.team_name_edit, self.team_manager_edit):
+            edit.textChanged.connect(self._refresh_dirty_badge)
+        self.member_navigation = EntryNavigationHelper(
+            self.member_table, lambda _row, col: col == 0, self.member_table.rowCount, self
+        )
+        self.member_table.setItemDelegate(self.member_navigation.build_delegate())
+        self.member_navigation.editor_changed.connect(self._refresh_dirty_badge)
 
     def _build_nav_panel(self) -> None:
         self.nav_panel = QWidget()
@@ -105,6 +119,7 @@ class TeamSetupTab(QWidget):
 
         self.team_search_edit = QLineEdit()
         self.team_search_edit.setPlaceholderText("搜索团队/区域/经理")
+        self.team_search_edit.setClearButtonEnabled(True)
 
         self.new_team_btn = QPushButton("新建团队")
         self.new_team_btn.setProperty("buttonRole", "primary")
@@ -145,123 +160,94 @@ class TeamSetupTab(QWidget):
         self.nav_layout.addWidget(self.empty_hint_label)
         self.nav_layout.addLayout(bottom_row)
 
-        self.nav_panel.setStyleSheet(
-            "\n".join(
-                [
-                    "QWidget#teamNavPanel { background-color: #F8FAFC; border: 1px solid #E0E4E8; border-radius: 6px; }",
-                    "QLabel#teamNavTitle { background: transparent; color: #2C3E50; font-size: 14px; font-weight: 700; }",
-                    "QListWidget#teamList { border: 1px solid #E0E4E8; border-radius: 4px; background: #FFFFFF; }",
-                    "QListWidget#teamList::item { padding: 10px 10px; border-bottom: 1px solid #F0F2F5; }",
-                    "QListWidget#teamList::item:selected { background: #FFF1F2; color: #9A1622; border-left: 4px solid #9A1622; font-weight: 700; }",
-                ]
-            )
-        )
-
     def _build_detail_panel(self) -> None:
         self.detail_panel = QWidget()
         self.detail_layout = QVBoxLayout(self.detail_panel)
-        self.detail_layout.setContentsMargins(8, 8, 8, 8)
+        self.detail_layout.setContentsMargins(4, 2, 2, 2)
         self.detail_layout.setSpacing(8)
 
         self._build_basic_group()
-        self._build_summary_group()
         self._build_member_group()
 
         self.detail_layout.addWidget(self.basic_group)
-        self.detail_layout.addWidget(self.summary_group)
         self.detail_layout.addWidget(self.member_group, 1)
 
     def _build_basic_group(self) -> None:
-        self.basic_group = QGroupBox("团队基础信息")
-        self.basic_grid = QGridLayout(self.basic_group)
-        self.basic_grid.setContentsMargins(10, 10, 10, 10)
-        self.basic_grid.setHorizontalSpacing(12)
-        self.basic_grid.setVerticalSpacing(8)
+        # Compact single-layer card combining basic team fields + 3-metric inline summary strip (<= 160px)
+        self.basic_group = CardFrame(margins=(12, 8, 12, 8), spacing=8, parent=self)
+        self.basic_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.basic_grid = QGridLayout()
+        self.basic_grid.setContentsMargins(0, 0, 0, 0)
+        self.basic_grid.setHorizontalSpacing(10)
+        self.basic_grid.setVerticalSpacing(6)
 
-        self.region_edit = QLineEdit()
-        self.team_name_edit = QLineEdit()
-        self.team_manager_edit = QLineEdit()
+        self.region_edit = QLineEdit(self.basic_group)
+        self.team_name_edit = QLineEdit(self.basic_group)
+        self.team_manager_edit = QLineEdit(self.basic_group)
 
-        self.cycle_base_date = QDateEdit()
-        self.cycle_base_date.setCalendarPopup(True)
+        self.cycle_base_date = configure_date_edit(QDateEdit(self.basic_group))
         self.cycle_base_date.setDate(QDate.currentDate())
 
-        region_label = self._build_form_label("区域")
-        manager_label = self._build_form_label("团队经理姓名")
-        team_label = self._build_form_label("团队名称")
-        cycle_base_label = self._build_form_label("周期基准日期")
-
-        self.basic_grid.addWidget(region_label, 0, 0)
+        self.basic_grid.addWidget(self._build_form_label("区域"), 0, 0)
         self.basic_grid.addWidget(self.region_edit, 0, 1)
-        self.basic_grid.addWidget(team_label, 0, 2)
+        self.basic_grid.addWidget(self._build_form_label("团队名称"), 0, 2)
         self.basic_grid.addWidget(self.team_name_edit, 0, 3)
 
-        self.basic_grid.addWidget(manager_label, 1, 0)
+        self.basic_grid.addWidget(self._build_form_label("团队经理"), 1, 0)
         self.basic_grid.addWidget(self.team_manager_edit, 1, 1)
-        self.basic_grid.addWidget(cycle_base_label, 1, 2)
+        self.basic_grid.addWidget(self._build_form_label("周期基准日"), 1, 2)
         self.basic_grid.addWidget(self.cycle_base_date, 1, 3)
 
         self.basic_grid.setColumnStretch(1, 1)
         self.basic_grid.setColumnStretch(3, 1)
+        self.basic_group.content_layout.addLayout(self.basic_grid)
+        self.basic_group.content_layout.addWidget(Separator("horizontal", self.basic_group))
 
-    def _build_summary_group(self) -> None:
-        self.summary_group = QGroupBox("自动摘要（系统计算）")
+        # Single-layer inline summary strip (NO Card-in-Card!)
+        self.summary_group = QWidget(self.basic_group)
         summary_layout = QHBoxLayout(self.summary_group)
-        summary_layout.setContentsMargins(10, 10, 10, 10)
-        summary_layout.setSpacing(8)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        summary_layout.setSpacing(14)
 
         self.cycle_code_label = QLabel("-")
         self.total_members_label = QLabel("0")
         self.team_target_label = QLabel("0.00")
 
-        self.cycle_card = self._build_summary_card("结算周期", self.cycle_code_label)
-        self.members_card = self._build_summary_card("总人数", self.total_members_label)
-        self.target_card = self._build_summary_card("团队结算周期目标", self.team_target_label)
+        self.cycle_card = self._build_summary_metric("结算周期", self.cycle_code_label, False)
+        self.members_card = self._build_summary_metric("成员人数", self.total_members_label, False)
+        self.target_card = self._build_summary_metric("团队结算周期目标", self.team_target_label, True)
 
         summary_layout.addWidget(self.cycle_card, 1)
+        summary_layout.addWidget(Separator("vertical", self.summary_group))
         summary_layout.addWidget(self.members_card, 1)
+        summary_layout.addWidget(Separator("vertical", self.summary_group))
         summary_layout.addWidget(self.target_card, 1)
-
-        self.summary_group.setStyleSheet(
-            "\n".join(
-                [
-                    "QFrame#summaryCard { background: #F8FAFC; border: 1px solid #E3E8EF; border-radius: 6px; }",
-                    "QLabel#summaryTitle { background: transparent; color: #6C7A89; font-size: 12px; }",
-                    "QLabel#summaryValue { background: transparent; color: #1F2937; font-size: 18px; font-weight: 700; }",
-                ]
-            )
-        )
+        self.basic_group.content_layout.addWidget(self.summary_group)
 
     def _build_member_group(self) -> None:
-        self.member_group = QGroupBox("客户经理名单与目标")
+        self.member_group = CardFrame("客户经理名单与目标", margins=(12, 10, 12, 10), spacing=8, parent=self)
         self.member_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        member_layout = QVBoxLayout(self.member_group)
-        member_layout.setContentsMargins(8, 8, 8, 8)
-        member_layout.setSpacing(8)
 
-        self.member_toolbar = QWidget()
-        toolbar_layout = QHBoxLayout(self.member_toolbar)
-        toolbar_layout.setContentsMargins(0, 0, 0, 0)
-        toolbar_layout.setSpacing(6)
-
-        self.add_member_btn = QPushButton("新增客户经理")
+        self.add_member_btn = QPushButton("新增客户经理", self.member_group)
         self.add_member_btn.setProperty("buttonRole", "secondary")
-        self.remove_member_btn = QPushButton("删除客户经理")
+        self.add_member_btn.setProperty("buttonSize", "sm")
+        self.remove_member_btn = QPushButton("删除客户经理", self.member_group)
         self.remove_member_btn.setProperty("buttonRole", "danger")
-        self.batch_member_btn = QPushButton("周期目标设置")
-        self.batch_member_btn.setProperty("buttonRole", "secondary")
+        self.remove_member_btn.setProperty("buttonSize", "sm")
+        self.batch_member_btn = QPushButton("周期目标设置", self.member_group)
+        self.batch_member_btn.setProperty("buttonRole", "accent")
+        self.batch_member_btn.setProperty("buttonSize", "sm")
         self.batch_member_btn.setToolTip("为当前团队设置本结算周期内各周目标。")
 
-        self.target_hint_label = QLabel("结算周期目标由本周期各周“目标回款”自动汇总")
-        self.target_hint_label.setObjectName("targetHint")
-        self.target_hint_label.setStyleSheet("color: #6C7A89;")
+        self.member_group.header_actions_layout.addWidget(self.add_member_btn)
+        self.member_group.header_actions_layout.addWidget(self.remove_member_btn)
+        self.member_group.header_actions_layout.addWidget(self.batch_member_btn)
+        self.member_toolbar = self.member_group.header_widget
 
-        toolbar_layout.addWidget(self.add_member_btn)
-        toolbar_layout.addWidget(self.remove_member_btn)
-        toolbar_layout.addWidget(self.batch_member_btn)
-        toolbar_layout.addStretch()
+        self.target_hint_label = QLabel("结算周期目标由本周期各周“目标回款”自动汇总", self.member_group)
+        self.target_hint_label.setObjectName("hintText")
 
-        self.member_table = QTableWidget(0, 2)
+        self.member_table = QTableWidget(0, 2, self.member_group)
         self.member_table.setHorizontalHeaderLabels(["客户经理姓名", "结算周期目标"])
         self.member_table.setAlternatingRowColors(True)
         self.member_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -269,47 +255,49 @@ class TeamSetupTab(QWidget):
         self.member_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._apply_member_table_columns()
 
-        self.detail_action_row = QWidget()
-        action_layout = QHBoxLayout(self.detail_action_row)
-        action_layout.setContentsMargins(0, 0, 0, 0)
-        action_layout.setSpacing(6)
-        self.reset_btn = QPushButton("重置")
+        self.reset_btn = QPushButton("重置", self.member_group)
         self.reset_btn.setProperty("buttonRole", "secondary")
-        self.save_btn = QPushButton("保存")
+        self.save_btn = QPushButton("保存配置", self.member_group)
         self.save_btn.setProperty("buttonRole", "primary")
-        action_layout.addStretch()
-        action_layout.addWidget(self.reset_btn)
-        action_layout.addWidget(self.save_btn)
+        self.dirty_badge = QLabel("● 有未保存修改", self.member_group)
+        self.dirty_badge.setProperty("pillRole", "warning")
 
-        member_layout.addWidget(self.member_toolbar)
-        member_layout.addWidget(self.target_hint_label)
-        member_layout.addWidget(self.member_table, 1)
-        member_layout.addWidget(self.detail_action_row)
+        self.member_group.content_layout.addWidget(self.member_table, 1)
+        self.member_group.footer_layout.addWidget(self.target_hint_label)
+        self.member_group.footer_layout.addStretch(1)
+        self.member_group.footer_layout.addWidget(self.dirty_badge)
+        self.member_group.footer_layout.addWidget(self.reset_btn)
+        self.member_group.footer_layout.addWidget(self.save_btn)
 
     @staticmethod
     def _build_form_label(text: str) -> QLabel:
         label = QLabel(text)
+        label.setObjectName("summaryTitle")
         label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        label.setMinimumWidth(92)
+        label.setMinimumWidth(72)
         return label
 
     @staticmethod
-    def _build_summary_card(title: str, value_label: QLabel) -> QWidget:
-        card = QFrame()
-        card.setObjectName("summaryCard")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(4)
-
-        title_label = QLabel(title)
+    def _build_summary_metric(title: str, value_label: QLabel, emphasis: bool = False) -> QWidget:
+        cell = QWidget()
+        cell.setObjectName("kpiCell")
+        cell.setAttribute(Qt.WA_StyledBackground, True)
+        if emphasis:
+            cell.setProperty("kpiEmphasis", True)
+        layout = QHBoxLayout(cell)
+        layout.setContentsMargins(8 if emphasis else 2, 2, 2, 2)
+        layout.setSpacing(8)
+        title_label = QLabel(title, cell)
         title_label.setObjectName("summaryTitle")
         value_label.setObjectName("summaryValue")
-        value_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-
+        font = value_label.font()
+        font.setPointSizeF(11.5 if emphasis else 10.5)
+        font.setBold(True)
+        value_label.setFont(font)
         layout.addWidget(title_label)
         layout.addWidget(value_label)
-        layout.addStretch()
-        return card
+        layout.addStretch(1)
+        return cell
 
     def _apply_member_table_columns(self) -> None:
         header = self.member_table.horizontalHeader()
@@ -339,6 +327,36 @@ class TeamSetupTab(QWidget):
         self._refresh_delete_button_state()
         self._refresh_weekly_target_button_state()
 
+    def _draft_values(self):
+        names = tuple(
+            item.text() if item is not None else ""
+            for item in (self.member_table.item(row, 0) for row in range(self.member_table.rowCount()))
+        )
+        return self.region_edit.text(), self.team_name_edit.text(), self.team_manager_edit.text(), names
+
+    def _mark_clean(self) -> None:
+        self._saved_values = self._draft_values()
+        self._refresh_dirty_badge()
+
+    def has_unsaved_changes(self) -> bool:
+        return self.member_navigation.editor_has_changes() or self._draft_values() != self._saved_values
+
+    def _refresh_dirty_badge(self, *_args) -> None:
+        if hasattr(self, "_saved_values"):
+            self.dirty_badge.setVisible(self.has_unsaved_changes())
+
+    def confirm_discard_or_save(self) -> bool:
+        self.member_navigation.commit_active_editor()
+        if not self.has_unsaved_changes():
+            return True
+        answer = QMessageBox.question(
+            self, "未保存的团队配置", "是否保存当前团队配置后继续？",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
+        )
+        if answer == QMessageBox.Save:
+            return self.on_save()
+        return answer == QMessageBox.Discard
+
     def _clear_editor(self) -> None:
         self.region_edit.clear()
         self.team_name_edit.clear()
@@ -352,6 +370,7 @@ class TeamSetupTab(QWidget):
         self._apply_member_table_columns()
         self._refresh_remove_member_button_state()
         self._refresh_weekly_target_button_state()
+        self._mark_clean()
 
     def _set_editor_enabled(self, enabled: bool) -> None:
         self.region_edit.setEnabled(enabled)
@@ -397,7 +416,7 @@ class TeamSetupTab(QWidget):
         except (TypeError, ValueError):
             return 0
 
-    def _render_team_list(self, selected_team_id: int | None = None) -> bool:
+    def _render_team_list(self, selected_team_id: int | None = None, select_first: bool = True) -> bool:
         search_text = self.team_search_edit.text().strip().casefold()
 
         self.team_list.blockSignals(True)
@@ -424,12 +443,18 @@ class TeamSetupTab(QWidget):
                 selected_row = self.team_list.count() - 1
 
         if self.team_list.count() > 0:
-            self.team_list.setCurrentRow(selected_row if selected_row >= 0 else 0)
+            self.team_list.setCurrentRow(0 if selected_row < 0 and select_first else selected_row)
 
         self.team_list.blockSignals(False)
         return self.team_list.count() > 0
 
     def reload_teams(self, select_team_id: int | None = None) -> None:
+        if self.confirm_discard_or_save():
+            self._reload_teams(select_team_id)
+
+    def _reload_teams(self, select_team_id: int | None = None) -> None:
+        if isinstance(select_team_id, bool):
+            select_team_id = None
         self.teams = self.team_service.list_teams()
 
         if not self.teams:
@@ -465,7 +490,7 @@ class TeamSetupTab(QWidget):
             self.team_list.setEnabled(False)
             self.empty_hint_label.setText("未找到匹配团队，请调整搜索关键词")
             self.empty_hint_label.setVisible(True)
-            self.load_team(int(target_id))
+            self._load_team(int(target_id))
             self._refresh_delete_button_state()
             return
 
@@ -474,34 +499,16 @@ class TeamSetupTab(QWidget):
 
         selected_id = self._selected_team_id_from_list()
         if selected_id > 0:
-            self.load_team(selected_id)
+            self._load_team(selected_id)
         self._refresh_delete_button_state()
-
-    def _team_index(self) -> int:
-        row = self.team_list.currentRow()
-        return row if row >= 0 else 0
-
-    def on_prev_team(self) -> None:
-        count = self.team_list.count()
-        if count <= 0:
-            return
-        idx = self._team_index()
-        idx = (idx - 1) % count
-        self.team_list.setCurrentRow(idx)
-
-    def on_next_team(self) -> None:
-        count = self.team_list.count()
-        if count <= 0:
-            return
-        idx = self._team_index()
-        idx = (idx + 1) % count
-        self.team_list.setCurrentRow(idx)
 
     def on_team_search_changed(self, _text: str) -> None:
         if not self.teams:
             return
 
-        has_visible_team = self._render_team_list(selected_team_id=self.current_team_id)
+        has_visible_team = self._render_team_list(
+            selected_team_id=self.current_team_id, select_first=not self.has_unsaved_changes()
+        )
         if not has_visible_team:
             self.team_list.setEnabled(False)
             self.empty_hint_label.setText("未找到匹配团队，请调整搜索关键词")
@@ -522,11 +529,13 @@ class TeamSetupTab(QWidget):
         if item is None:
             return
         team_id = int(item.data(Qt.UserRole) or 0)
-        if team_id > 0:
+        if team_id > 0 and team_id != self.current_team_id:
             self.load_team(team_id)
         self._refresh_delete_button_state()
 
     def on_new_team(self) -> None:
+        if not self.confirm_discard_or_save():
+            return
         self.current_team_id = None
         self._set_mode(True)
         self.empty_hint_label.setVisible(False)
@@ -539,12 +548,21 @@ class TeamSetupTab(QWidget):
         self._refresh_delete_button_state()
 
     def on_reset(self) -> None:
+        if not self.confirm_discard_or_save():
+            return
         if self._is_new_team_mode or not self.current_team_id:
             self._clear_editor()
             return
-        self.load_team(int(self.current_team_id))
+        self._load_team(int(self.current_team_id))
 
     def load_team(self, team_id: int) -> None:
+        if self.confirm_discard_or_save():
+            self._load_team(team_id)
+        # A cancelled selection or a save that repopulated the list must
+        # leave its highlight on the team actually shown in the editor.
+        self._render_team_list(self.current_team_id, select_first=False)
+
+    def _load_team(self, team_id: int) -> None:
         team = self.team_service.get_team(team_id)
         if team is None:
             return
@@ -558,7 +576,7 @@ class TeamSetupTab(QWidget):
         self.region_edit.setText(str(team.get("region", "")))
         self.team_name_edit.setText(str(team.get("team_name", "")))
         self.team_manager_edit.setText(str(team.get("team_manager_name", "")))
-        self.refresh_cycle_related()
+        self._refresh_cycle_related(preserve_roster=False)
         self._refresh_delete_button_state()
         self._refresh_weekly_target_button_state()
 
@@ -571,6 +589,11 @@ class TeamSetupTab(QWidget):
         if team_id <= 0:
             QMessageBox.warning(self, "提示", "请先选择并保存团队")
             return
+        if self.has_unsaved_changes():
+            if not self.confirm_discard_or_save():
+                return
+            if self.has_unsaved_changes():
+                self._load_team(team_id)
 
         dialog = WeeklyTargetDialog(
             weekly_target_service=self.weekly_target_service,
@@ -579,10 +602,10 @@ class TeamSetupTab(QWidget):
             settlement_cycle_rule_key=self._cycle_rule_key(),
             parent=self,
         )
-        dialog.targets_saved.connect(self.refresh_cycle_related)
         dialog_exec(dialog)
         if dialog.was_saved:
             self.refresh_cycle_related()
+            self.targets_saved.emit()
 
     def _operator(self) -> str:
         try:
@@ -599,12 +622,14 @@ class TeamSetupTab(QWidget):
         if team_id <= 0:
             QMessageBox.warning(self, "提示", "请先选择团队")
             return
+        if not self.confirm_discard_or_save():
+            return
 
         team = self.team_service.get_team(team_id)
         if team is None:
             QMessageBox.warning(self, "提示", "当前团队不存在或已归档")
             self.current_team_id = None
-            self.reload_teams()
+            self._reload_teams()
             return
 
         team_name = str(team.get("team_name", "")).strip()
@@ -652,7 +677,7 @@ class TeamSetupTab(QWidget):
         QMessageBox.information(self, "删除成功", message)
         self.current_team_id = None
         self._set_mode(False)
-        self.reload_teams()
+        self._reload_teams()
         self.team_archived.emit()
 
     def _refresh_member_stats_from_table(self) -> None:
@@ -665,25 +690,24 @@ class TeamSetupTab(QWidget):
             if not name:
                 continue
             member_count += 1
-            ok, target, _ = validate_non_negative_decimal_input((target_item.text() if target_item else "0").strip())
+            raw_text = (target_item.text() if target_item else "0").strip().replace(",", "")
+            ok, target, _ = validate_non_negative_decimal_input(raw_text)
             total_target += target if ok else 0.0
 
         self.total_members_label.setText(str(member_count))
-        self.team_target_label.setText(f"{total_target:.2f}")
+        self.team_target_label.setText(format_money_display(total_target))
 
     def on_member_table_item_changed(self, _item: QTableWidgetItem) -> None:
         self._refresh_member_stats_from_table()
-
-    def _target_display_item(self, target: float) -> QTableWidgetItem:
-        target_item = QTableWidgetItem(f"{float(target or 0):.2f}")
-        target_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        target_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
-        target_item.setToolTip("由周期目标设置中的各周目标回款自动汇总")
-        return target_item
+        self._refresh_dirty_badge()
 
     def _list_members_with_auto_targets(self, cycle_code: str) -> list[dict]:
         if self.weekly_target_service is None:
-            return self.team_service.list_members_with_targets(self.current_team_id, cycle_code)
+            return self.team_service.list_members_with_targets(
+                self.current_team_id,
+                cycle_code,
+                self._cycle_rule_key(),
+            )
 
         target_rows = self.weekly_target_service.get_account_manager_cycle_targets(
             team_id=int(self.current_team_id or 0),
@@ -701,6 +725,9 @@ class TeamSetupTab(QWidget):
         ]
 
     def refresh_cycle_related(self, *_args) -> None:
+        self._refresh_cycle_related(preserve_roster=self.has_unsaved_changes())
+
+    def _refresh_cycle_related(self, preserve_roster: bool) -> None:
         cycle_code = self._cycle_code()
         self.cycle_code_label.setText(cycle_code)
 
@@ -710,18 +737,24 @@ class TeamSetupTab(QWidget):
             return
 
         rows = self._list_members_with_auto_targets(cycle_code)
-        self.member_table.blockSignals(True)
-        self.member_table.setRowCount(len(rows))
-        total_target = 0.0
-        for i, row in enumerate(rows):
-            self.member_table.setItem(i, 0, QTableWidgetItem(str(row.get("account_manager_name", ""))))
-            target = float(row.get("target_amount", 0) or 0)
-            total_target += target
-            self.member_table.setItem(i, 1, self._target_display_item(target))
-        self.member_table.blockSignals(False)
-
-        self.total_members_label.setText(str(len(rows)))
-        self.team_target_label.setText(f"{total_target:.2f}")
+        with batch_table_update(self.member_table):
+            if preserve_roster:
+                amounts = {row["account_manager_id"]: row.get("target_amount", 0) for row in rows}
+                for i in range(self.member_table.rowCount()):
+                    item = self.member_table.item(i, 0)
+                    target = amounts.get(item.data(Qt.UserRole), 0) if item else 0
+                    self.member_table.setItem(i, 1, create_readonly_target_item(float(target or 0)))
+            else:
+                self.member_table.setRowCount(len(rows))
+                for i, row in enumerate(rows):
+                    name = QTableWidgetItem(str(row.get("account_manager_name", "")))
+                    name.setTextAlignment(Qt.AlignCenter)
+                    name.setData(Qt.UserRole, row.get("account_manager_id"))
+                    self.member_table.setItem(i, 0, name)
+                    target = float(row.get("target_amount", 0) or 0)
+                    self.member_table.setItem(i, 1, create_readonly_target_item(target))
+                self._mark_clean()
+        self._refresh_member_stats_from_table()
         self._apply_member_table_columns()
         self._refresh_remove_member_button_state()
         self._refresh_weekly_target_button_state()
@@ -730,10 +763,13 @@ class TeamSetupTab(QWidget):
         row = self.member_table.rowCount()
         self.member_table.blockSignals(True)
         self.member_table.insertRow(row)
-        self.member_table.setItem(row, 0, QTableWidgetItem(""))
-        self.member_table.setItem(row, 1, self._target_display_item(0.0))
+        name_item = QTableWidgetItem("")
+        name_item.setTextAlignment(Qt.AlignCenter)
+        self.member_table.setItem(row, 0, name_item)
+        self.member_table.setItem(row, 1, create_readonly_target_item(0.0))
         self.member_table.blockSignals(False)
         self.member_table.setCurrentCell(row, 0)
+        self._refresh_dirty_badge()
         self._refresh_member_stats_from_table()
         self._apply_member_table_columns()
         self._refresh_remove_member_button_state()
@@ -744,6 +780,7 @@ class TeamSetupTab(QWidget):
             self.member_table.blockSignals(True)
             self.member_table.removeRow(row)
             self.member_table.blockSignals(False)
+            self._refresh_dirty_badge()
         self._refresh_member_stats_from_table()
         self._apply_member_table_columns()
         self._refresh_remove_member_button_state()
@@ -764,35 +801,41 @@ class TeamSetupTab(QWidget):
             members.append({"account_manager_name": name})
         return members
 
-    def on_save(self) -> None:
+    def on_save(self) -> bool:
+        self.member_navigation.commit_active_editor()
         try:
             members = self._collect_members()
         except ValueError as exc:
             QMessageBox.warning(self, "校验失败", str(exc))
-            return
+            return False
 
         if not members:
             QMessageBox.warning(self, "提示", "请至少保留一位客户经理")
-            return
+            return False
 
-        ok, message, team_id = self.team_service.save_team_config(
-            team_id=self.current_team_id,
-            region=self.region_edit.text().strip(),
-            team_name=self.team_name_edit.text().strip(),
-            team_manager_name=self.team_manager_edit.text().strip(),
-            settlement_cycle_code=self._cycle_code(),
-            members=members,
-            sync_cycle_targets=False,
-        )
+        try:
+            ok, message, team_id = self.team_service.save_team_config(
+                team_id=self.current_team_id,
+                region=self.region_edit.text().strip(),
+                team_name=self.team_name_edit.text().strip(),
+                team_manager_name=self.team_manager_edit.text().strip(),
+                settlement_cycle_code=self._cycle_code(),
+                members=members,
+                sync_cycle_targets=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return False
         if not ok:
             QMessageBox.warning(self, "保存失败", message)
-            return
+            return False
 
         self.current_team_id = team_id
-        QMessageBox.information(self, "提示", message)
-        self.reload_teams(select_team_id=team_id)
+        self._reload_teams(select_team_id=team_id)
+        show_window_toast(self, message, "success")
         if team_id:
             self.config_saved.emit(team_id)
+        return True
 
     def _scale(self, value: int, floor: int) -> int:
         factor = float(self.window().property("_view_scale_factor") or 1.0) if self.window() is not None else 1.0
@@ -801,69 +844,33 @@ class TeamSetupTab(QWidget):
     def apply_layout_profile(self, profile: LayoutProfile) -> None:
         self._layout_profile = profile
         metrics = profile.metrics
+        factor = float(self.window().property("_view_scale_factor") or 1.0) if self.window() is not None else 1.0
 
-        page_margin = self._scale(metrics.page_margin, 4)
-        section_margin = self._scale(metrics.section_margin, 4)
-        page_spacing = self._scale(metrics.page_spacing, 3)
-        section_spacing = self._scale(metrics.section_spacing, 3)
+        configure_date_edit(self.cycle_base_date, factor)
 
-        self.root_layout.setContentsMargins(page_margin, page_margin, page_margin, page_margin)
-        self.root_layout.setSpacing(page_spacing)
-
-        self.nav_layout.setContentsMargins(page_margin, page_margin, page_margin, page_margin)
-        self.nav_layout.setSpacing(page_spacing)
-
-        self.detail_layout.setContentsMargins(page_margin, page_margin, page_margin, page_margin)
-        self.detail_layout.setSpacing(page_spacing)
-
-        self.basic_grid.setContentsMargins(section_margin, section_margin, section_margin, section_margin)
-        self.basic_grid.setHorizontalSpacing(section_spacing + 4)
-        self.basic_grid.setVerticalSpacing(section_spacing)
-
-        control_h = self._scale(metrics.control_height, 22)
-        for widget in [self.team_search_edit, self.region_edit, self.team_name_edit, self.team_manager_edit, self.cycle_base_date]:
-            widget.setMinimumHeight(control_h)
-
-        btn_h = self._scale(metrics.button_height, 26)
-        for btn in [
-            self.new_team_btn,
-            self.delete_team_btn,
-            self.reload_btn,
-            self.add_member_btn,
-            self.remove_member_btn,
-            self.batch_member_btn,
-            self.target_hint_label,
-            self.save_btn,
-            self.reset_btn,
-        ]:
-            btn.setMinimumHeight(btn_h)
-
-        row_height = self._scale(metrics.table_row_height, 22)
-        header_height = self._scale(metrics.table_header_height, 24)
+        row_height = self._scale(metrics.table_row_height, 24)
+        header_height = self._scale(metrics.table_header_height, 28)
         self.member_table.verticalHeader().setDefaultSectionSize(row_height)
         self.member_table.horizontalHeader().setMinimumHeight(header_height)
-        self.member_table.horizontalHeader().resizeSection(1, self._scale(170, 120))
+        self.member_table.horizontalHeader().resizeSection(1, self._scale(175, 130))
 
-        card_h = self._scale(72, 56)
-        for card in [self.cycle_card, self.members_card, self.target_card]:
-            card.setMinimumHeight(card_h)
-
-        nav_width = self._scale(280, 220)
+        nav_width = self._scale(264, 210)
         self.nav_panel.setMinimumWidth(nav_width)
         self.nav_panel.setMaximumWidth(nav_width)
 
         self.main_splitter.setSizes([nav_width, self._scale(1000, 640)])
 
     def apply_view_scale(self, factor: float) -> None:
+        configure_date_edit(self.cycle_base_date, factor)
         if self._layout_profile is not None:
             self.apply_layout_profile(self._layout_profile)
             return
 
-        row_height = max(22, int(round(30 * factor)))
-        header_height = max(24, int(round(34 * factor)))
+        row_height = max(24, int(round(30 * factor)))
+        header_height = max(28, int(round(34 * factor)))
         self.member_table.verticalHeader().setDefaultSectionSize(row_height)
         self.member_table.horizontalHeader().setMinimumHeight(header_height)
-        self.member_table.horizontalHeader().resizeSection(1, max(120, int(round(170 * factor))))
-        nav_width = max(220, int(round(280 * factor)))
+        self.member_table.horizontalHeader().resizeSection(1, max(130, int(round(175 * factor))))
+        nav_width = max(210, int(round(264 * factor)))
         self.nav_panel.setMinimumWidth(nav_width)
         self.nav_panel.setMaximumWidth(nav_width)

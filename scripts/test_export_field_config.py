@@ -126,6 +126,7 @@ def _insert_daily_record(record_repo):
 
 
 def main():
+    from app import APP_VERSION
     from app.db.database import DatabaseManager
     from app.db.repositories import (
         AccountManagerRepository,
@@ -156,6 +157,7 @@ def main():
         manager_repo = AccountManagerRepository(db)
         cycle_target_repo = CycleTargetRepository(db)
         settings_service = _SettingsService()
+        settings_service.set("app_version", "1.1-win7")
         template_service = _TemplateService()
         team_service = TeamService(team_repo, manager_repo, cycle_target_repo, settings_service)
         record_service = RecordService(
@@ -194,6 +196,7 @@ def main():
         )
         _assert(ok and json_path, "full json export failed: {}".format(message))
         exported_payload = load_json_file(Path(str(json_path)))
+        _assert(exported_payload["metadata"]["app_version"] == APP_VERSION, "JSON must identify the running version")
         _assert(
             exported_payload["records"][0].get("dynamic_export_count") == 7,
             "full json export should include dynamic field",

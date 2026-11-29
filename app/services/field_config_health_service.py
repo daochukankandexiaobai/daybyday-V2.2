@@ -130,8 +130,8 @@ class FieldConfigHealthService:
             aggregation = str(row.get("aggregation", "") or "")
             formula_id = str(row.get("formula_id", "") or "")
             enabled = int(row.get("enabled", 0) or 0) == 1
-            if field_key and not FIELD_KEY_RE.match(field_key):
-                bad_keys.append(field_key)
+            if not field_key or not FIELD_KEY_RE.match(field_key):
+                bad_keys.append(field_key or "(空编码)")
             if not label.strip():
                 empty_labels.append(field_key or "(空编码)")
             if (
@@ -143,7 +143,7 @@ class FieldConfigHealthService:
                 lonely_fields.append(field_key)
             if enabled and category == CATEGORY_RAW_DAILY and data_type in NUMERIC_TYPES and aggregation in {"", "none"}:
                 numeric_without_aggregation.append(field_key)
-            if enabled and data_type in TEXT_TYPES and aggregation in NUMERIC_AGGREGATIONS:
+            if enabled and data_type not in NUMERIC_TYPES and aggregation in NUMERIC_AGGREGATIONS:
                 text_numeric_aggregation.append(field_key)
             if enabled and (category == CATEGORY_FORMULA or aggregation == "formula"):
                 if not formula_id or not self.formula_service.is_formula_known(formula_id):
@@ -212,7 +212,7 @@ class FieldConfigHealthService:
                 and aggregation != "latest"
             ):
                 query_non_aggregatable.append(field_key)
-            if page_key == PAGE_ANALYSIS and data_type in TEXT_TYPES:
+            if page_key == PAGE_ANALYSIS and data_type not in NUMERIC_TYPES:
                 analysis_text.append(field_key)
             if page_key == PAGE_DATA_ENTRY and category == CATEGORY_FORMULA:
                 entry_formula.append(field_key)
@@ -260,6 +260,9 @@ class FieldConfigHealthService:
                 payload = json.loads(str(template.get("config_json", "{}") or "{}"))
             except ValueError as exc:
                 self._add(items, "error", "PNG 模板 JSON 损坏", "{}：{}".format(template_key, exc))
+                continue
+            if not isinstance(payload, dict):
+                self._add(items, "error", "PNG 模板格式错误", "{} 根节点必须是 JSON 对象。".format(template_key))
                 continue
             sections = payload.get("sections", [])
             if not isinstance(sections, list):

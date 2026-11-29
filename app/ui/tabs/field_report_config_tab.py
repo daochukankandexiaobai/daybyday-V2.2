@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Dict, List
 
 from app.fields.registry import (
@@ -18,9 +19,15 @@ from app.services.field_admin_config_service import (
     DATA_TYPES,
 )
 from app.ui.tabs.config_pack_tab import ConfigPackTab
+from app.ui.theme import SEMANTIC_DANGER_BG, SEMANTIC_DANGER_FG, SEMANTIC_WARNING_BG, SEMANTIC_WARNING_FG
+from app.ui.ui_helpers import batch_table_update
+from app.ui.widgets.busy_feedback import run_with_busy_button
+from app.ui.widgets.sliding_tab_bar import SlidingTabBar
+from app.ui.widgets.toast import show_export_toast, show_window_toast
 from app.utils.qt_compat import Qt, Signal
 from app.utils.qt_compat import (
     QCheckBox,
+    QColor,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -98,6 +105,12 @@ class FieldReportConfigTab(QWidget):
         root.addLayout(backup_bar)
 
         self.tabs = QTabWidget()
+        self.tabs.setTabBar(SlidingTabBar(self.tabs))
+        self.tabs.setDocumentMode(True)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
         self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.overview_tab = self._build_overview_tab()
         self.field_tab = self._build_field_tab()
@@ -120,7 +133,11 @@ class FieldReportConfigTab(QWidget):
         self.config_import_btn.clicked.connect(self.on_import_config)
         self.config_reset_btn.clicked.connect(self.on_reset_all_config)
         if self.config_pack_tab is not None:
-            self.config_pack_tab.config_changed.connect(self.config_changed.emit)
+            self.config_pack_tab.config_changed.connect(self._on_config_pack_changed)
+
+    def _on_config_pack_changed(self) -> None:
+        self.reload()
+        self.config_changed.emit()
 
     def _build_overview_tab(self) -> QWidget:
         page = QWidget()
@@ -175,7 +192,7 @@ class FieldReportConfigTab(QWidget):
         self.overview_export_btn = QPushButton("导出配置备份")
         self.overview_reset_btn = QPushButton("恢复默认配置")
         self.overview_new_metric_btn.setProperty("buttonRole", "primary")
-        self.overview_health_btn.setProperty("buttonRole", "primary")
+        self.overview_health_btn.setProperty("buttonRole", "accent")
         self.overview_reset_btn.setProperty("buttonRole", "danger")
         for btn in (
             self.overview_entry_btn,
@@ -509,6 +526,11 @@ class FieldReportConfigTab(QWidget):
         self.on_new_field()
 
     def on_check_config(self) -> None:
+        summary = run_with_busy_button(self.overview_health_btn, "检查中…", self._check_config, self)
+        level = "error" if summary.get("error_count") else "warning" if summary.get("warning_count") else "success"
+        show_window_toast(self, self.health_summary_label.text(), level)
+
+    def _check_config(self) -> dict:
         result = self.field_admin_config_service.run_config_health_check(operator=self._operator())
         summary = result.get("summary", {})
         self.health_summary_label.setText(
@@ -523,27 +545,35 @@ class FieldReportConfigTab(QWidget):
         self._fill_health_table(self._last_health_items)
         self.reload_overview()
         self.config_changed.emit()
+        return summary
 
     def on_copy_health_results(self) -> None:
         text = self._format_health_items(self._last_health_items)
         if not text:
             text = self.health_summary_label.text()
         QApplication.clipboard().setText(text)
-        QMessageBox.information(self, "提示", "配置检查结果已复制")
+        show_window_toast(self, "配置检查结果已复制", "success")
 
     def _fill_health_table(self, items: List[Dict[str, Any]]) -> None:
-        self.health_table.setRowCount(len(items))
-        for row_idx, item in enumerate(items):
-            values = [
-                self._health_level_label(str(item.get("level", ""))),
-                item.get("title", ""),
-                item.get("detail", ""),
-            ]
-            for col, value in enumerate(values):
-                table_item = QTableWidgetItem(str(value))
-                table_item.setFlags(table_item.flags() & ~Qt.ItemIsEditable)
-                self.health_table.setItem(row_idx, col, table_item)
-        self._apply_table_resize_policy(self.health_table, stretch_columns=[2], compact_columns=[0, 1])
+        with batch_table_update(self.health_table):
+            self.health_table.setRowCount(len(items))
+            for row_idx, item in enumerate(items):
+                values = [
+                    self._health_level_label(str(item.get("level", ""))),
+                    item.get("title", ""),
+                    item.get("detail", ""),
+                ]
+                for col, value in enumerate(values):
+                    table_item = QTableWidgetItem(str(value))
+                    table_item.setFlags(table_item.flags() & ~Qt.ItemIsEditable)
+                    if item.get("level") == "error":
+                        table_item.setBackground(QColor(SEMANTIC_DANGER_BG))
+                        table_item.setForeground(QColor(SEMANTIC_DANGER_FG))
+                    elif item.get("level") == "warning":
+                        table_item.setBackground(QColor(SEMANTIC_WARNING_BG))
+                        table_item.setForeground(QColor(SEMANTIC_WARNING_FG))
+                    self.health_table.setItem(row_idx, col, table_item)
+            self._apply_table_resize_policy(self.health_table, stretch_columns=[2], compact_columns=[0, 1])
 
     def _format_health_items(self, items: List[Dict[str, Any]]) -> str:
         lines = []
@@ -569,25 +599,26 @@ class FieldReportConfigTab(QWidget):
 
     def reload_fields(self) -> None:
         self._field_rows = self.field_admin_config_service.list_fields(include_disabled=True)
-        self.field_table.setRowCount(len(self._field_rows))
-        for row_idx, row in enumerate(self._field_rows):
-            values = [
-                row.get("field_key", ""),
-                row.get("label", ""),
-                row.get("data_type", ""),
-                row.get("category", ""),
-                row.get("group_key", ""),
-                row.get("aggregation", ""),
-                "是" if int(row.get("enabled", 0) or 0) else "否",
-                "是" if int(row.get("editable", 0) or 0) else "否",
-                "是" if int(row.get("system_field", 0) or 0) else "否",
-            ]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                item.setData(Qt.UserRole, row.get("field_key", ""))
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                self.field_table.setItem(row_idx, col, item)
-        self._apply_table_resize_policy(self.field_table, stretch_columns=[0, 1], compact_columns=[2, 6, 7, 8])
+        with batch_table_update(self.field_table):
+            self.field_table.setRowCount(len(self._field_rows))
+            for row_idx, row in enumerate(self._field_rows):
+                values = [
+                    row.get("field_key", ""),
+                    row.get("label", ""),
+                    row.get("data_type", ""),
+                    row.get("category", ""),
+                    row.get("group_key", ""),
+                    row.get("aggregation", ""),
+                    "是" if int(row.get("enabled", 0) or 0) else "否",
+                    "是" if int(row.get("editable", 0) or 0) else "否",
+                    "是" if int(row.get("system_field", 0) or 0) else "否",
+                ]
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(str(value))
+                    item.setData(Qt.UserRole, row.get("field_key", ""))
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    self.field_table.setItem(row_idx, col, item)
+            self._apply_table_resize_policy(self.field_table, stretch_columns=[0, 1], compact_columns=[2, 6, 7, 8])
         if self._field_rows and not self._current_field_key:
             self.field_table.selectRow(0)
 
@@ -596,6 +627,7 @@ class FieldReportConfigTab(QWidget):
         self.field_key_edit.setEnabled(True)
         self.field_key_edit.setText("")
         self.field_label_edit.setText("")
+        self.data_type_combo.setEnabled(True)
         self.data_type_combo.setCurrentText("int")
         self.category_combo.setCurrentText("raw_daily")
         self.group_key_edit.setText("process_behavior")
@@ -663,7 +695,7 @@ class FieldReportConfigTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "显示配置保存失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.reload()
         self.config_changed.emit()
 
@@ -682,7 +714,7 @@ class FieldReportConfigTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "停用失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.reload()
         self.config_changed.emit()
 
@@ -703,28 +735,29 @@ class FieldReportConfigTab(QWidget):
 
     def load_page_config(self, page_key: str, table: QTableWidget) -> None:
         rows = self.field_admin_config_service.list_page_config(str(page_key or ""))
-        table.setRowCount(len(rows))
-        for row_idx, row in enumerate(rows):
-            visible_item = QTableWidgetItem("")
-            visible_item.setCheckState(Qt.Checked if int(row.get("visible", 0) or 0) else Qt.Unchecked)
-            visible_item.setData(Qt.UserRole, row.get("field_key", ""))
-            visible_item.setFlags(visible_item.flags() | Qt.ItemIsUserCheckable)
-            table.setItem(row_idx, 0, visible_item)
+        with batch_table_update(table):
+            table.setRowCount(len(rows))
+            for row_idx, row in enumerate(rows):
+                visible_item = QTableWidgetItem("")
+                visible_item.setCheckState(Qt.Checked if int(row.get("visible", 0) or 0) else Qt.Unchecked)
+                visible_item.setData(Qt.UserRole, row.get("field_key", ""))
+                visible_item.setFlags(visible_item.flags() | Qt.ItemIsUserCheckable)
+                table.setItem(row_idx, 0, visible_item)
 
-            values = [
-                row.get("field_key", ""),
-                row.get("label", ""),
-                row.get("data_type", ""),
-                row.get("group_key", ""),
-                row_idx + 1,
-            ]
-            for col, value in enumerate(values, start=1):
-                item = QTableWidgetItem(str(value))
-                item.setData(Qt.UserRole, row.get("field_key", ""))
-                if col not in {4}:
-                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                table.setItem(row_idx, col, item)
-        self._apply_table_resize_policy(table, stretch_columns=[1, 2, 4], compact_columns=[0, 3, 5])
+                values = [
+                    row.get("field_key", ""),
+                    row.get("label", ""),
+                    row.get("data_type", ""),
+                    row.get("group_key", ""),
+                    row_idx + 1,
+                ]
+                for col, value in enumerate(values, start=1):
+                    item = QTableWidgetItem(str(value))
+                    item.setData(Qt.UserRole, row.get("field_key", ""))
+                    if col not in {4}:
+                        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    table.setItem(row_idx, col, item)
+            self._apply_table_resize_policy(table, stretch_columns=[1, 2, 4], compact_columns=[0, 3, 5])
 
     def on_save_page_config(self, page_key: str, table: QTableWidget) -> None:
         rows = self._collect_page_table_rows(table)
@@ -736,7 +769,7 @@ class FieldReportConfigTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "保存失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.load_page_config(page_key, table)
         self.config_changed.emit()
 
@@ -750,7 +783,7 @@ class FieldReportConfigTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "恢复失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.load_page_config(page_key, table)
         self.config_changed.emit()
 
@@ -786,10 +819,12 @@ class FieldReportConfigTab(QWidget):
             target = table.rowCount() - 1
         if target == current:
             return
-        row_values = self._take_table_row(table, current)
-        self._insert_table_row(table, target, row_values)
-        table.selectRow(target)
-        self._renumber_page_table(table)
+        with batch_table_update(table):
+            row_values = self._take_table_row(table, current)
+            self._insert_table_row(table, target, row_values)
+            table.setCurrentCell(target, 0)
+            table.selectRow(target)
+            self._renumber_page_table(table)
 
     def _take_table_row(self, table: QTableWidget, row: int) -> List[QTableWidgetItem]:
         values = []
@@ -846,7 +881,7 @@ class FieldReportConfigTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "保存失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.load_png_template()
         self.config_changed.emit()
 
@@ -861,7 +896,7 @@ class FieldReportConfigTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "恢复失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.load_png_template()
         self.config_changed.emit()
 
@@ -879,14 +914,15 @@ class FieldReportConfigTab(QWidget):
         )
         if not file_path:
             return
-        ok, message = self.field_admin_config_service.export_field_config_to_json(
-            file_path,
-            operator=self._operator(),
+        button = self.overview_export_btn if self.sender() is self.overview_export_btn else self.config_export_btn
+        ok, message = run_with_busy_button(
+            button, "导出中…",
+            lambda: self.field_admin_config_service.export_field_config_to_json(file_path, operator=self._operator()), self,
         )
         if not ok:
             QMessageBox.warning(self, "导出失败", message)
             return
-        QMessageBox.information(self, "提示", "字段配置已导出：\n{}".format(message))
+        show_export_toast(self, "字段配置已导出：{}".format(Path(file_path).name), Path(file_path).parent)
 
     def on_import_config(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -903,14 +939,14 @@ class FieldReportConfigTab(QWidget):
             "导入字段配置会覆盖页面显示配置和模板配置，但不会删除历史日报数据。是否继续？",
         ) != QMessageBox.Yes:
             return
-        ok, message = self.field_admin_config_service.import_field_config_from_json(
-            file_path,
-            operator=self._operator(),
+        ok, message = run_with_busy_button(
+            self.config_import_btn, "导入中…",
+            lambda: self.field_admin_config_service.import_field_config_from_json(file_path, operator=self._operator()), self,
         )
         if not ok:
             QMessageBox.warning(self, "导入失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.reload()
         self.config_changed.emit()
 
@@ -925,6 +961,6 @@ class FieldReportConfigTab(QWidget):
         if not ok:
             QMessageBox.warning(self, "恢复失败", message)
             return
-        QMessageBox.information(self, "提示", message)
+        show_window_toast(self, message, "success")
         self.reload()
         self.config_changed.emit()

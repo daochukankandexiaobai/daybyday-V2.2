@@ -2,7 +2,23 @@ from __future__ import annotations
 
 from typing import Callable
 
-from app.utils.qt_compat import QEvent, QLineEdit, QModelIndex, QObject, QStyledItemDelegate, QTableWidget, Qt
+from app.ui.theme import BRAND_PRIMARY
+from app.utils.qt_compat import (
+    QColor,
+    QEvent,
+    QLineEdit,
+    QModelIndex,
+    QObject,
+    QPen,
+    QStyle,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
+    QTableWidget,
+    QTimer,
+    Qt,
+    Signal,
+    qt_enum_value,
+)
 
 
 class EntryNavigationDelegate(QStyledItemDelegate):
@@ -10,15 +26,45 @@ class EntryNavigationDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self.navigator = navigator
 
+    def paint(self, painter, option, index: QModelIndex) -> None:  # noqa: ANN001
+        opt = QStyleOptionViewItem(option)
+        selected = bool(opt.state & QStyle.State_Selected)
+        opt.state &= ~QStyle.State_HasFocus
+        if selected:
+            opt.state &= ~QStyle.State_Selected
+            painter.save()
+            painter.fillRect(opt.rect, QColor("#FFFBF5"))
+            painter.restore()
+        super().paint(painter, opt, index)
+        if selected:
+            painter.save()
+            pen = QPen(QColor(BRAND_PRIMARY), 2)
+            pen.setJoinStyle(Qt.MiterJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(opt.rect.adjusted(1, 1, -1, -1))
+            painter.restore()
+
     def createEditor(self, parent, option, index: QModelIndex):  # noqa: ANN001
         editor = super().createEditor(parent, option, index)
         if editor is not None and index.isValid():
             self.navigator.register_editor(editor, int(index.row()), int(index.column()))
         return editor
 
+    def destroyEditor(self, editor, index):
+        self.navigator.unregister_editor(id(editor))
+        super().destroyEditor(editor, index)
+
+    def eventFilter(self, watched, event):
+        if self.navigator.handle_navigation(watched, event):
+            return True
+        return super().eventFilter(watched, event)
+
 
 class EntryNavigationHelper(QObject):
     """集中处理录入表格键盘导航（Enter/Tab/方向键）。"""
+
+    editor_changed = Signal()
 
     def __init__(
         self,
@@ -32,6 +78,7 @@ class EntryNavigationHelper(QObject):
         self.is_editable_cell = is_editable_cell
         self.data_row_count_getter = data_row_count_getter
         self._editor_positions: dict[int, tuple[int, int]] = {}
+        self._active_editor = None
         self._install()
 
     def build_delegate(self) -> EntryNavigationDelegate:
@@ -45,8 +92,36 @@ class EntryNavigationHelper(QObject):
     def register_editor(self, editor, row: int, col: int) -> None:  # noqa: ANN001
         key = id(editor)
         self._editor_positions[key] = (row, col)
-        editor.installEventFilter(self)
-        editor.destroyed.connect(lambda *_: self._editor_positions.pop(key, None))
+        self._active_editor = editor
+        editor.destroyed.connect(lambda *_: self.unregister_editor(key, notify=False))
+        if isinstance(editor, QLineEdit):
+            editor.setAlignment(Qt.AlignCenter)
+            editor.setStyleSheet("QLineEdit:focus { border: 2px solid %s; padding: 0px 2px; }" % BRAND_PRIMARY)
+            editor.textEdited.connect(lambda _text: self.editor_changed.emit())
+            # Qt sets the model text after createEditor returns.
+            QTimer.singleShot(0, lambda: editor.selectAll() if self._active_editor is editor and not editor.isModified() else None)
+
+    def unregister_editor(self, key, notify=True):
+        self._editor_positions.pop(key, None)
+        if self._active_editor is not None and id(self._active_editor) == key:
+            self._active_editor = None
+            if notify:
+                self.editor_changed.emit()
+
+    def editor_has_changes(self) -> bool:
+        editor = self._active_editor
+        if not isinstance(editor, QLineEdit):
+            return False
+        pos = self._editor_positions.get(id(editor))
+        item = self.table.item(*pos) if pos is not None else None
+        return item is not None and editor.text() != item.text()
+
+    def commit_active_editor(self) -> None:
+        editor = self._active_editor
+        if editor is not None:
+            delegate = self.table.itemDelegate()
+            delegate.commitData.emit(editor)
+            delegate.closeEditor.emit(editor, QStyledItemDelegate.NoHint)
 
     def _editable_cells(self) -> list[tuple[int, int]]:
         rows = max(0, int(self.data_row_count_getter()))
@@ -224,11 +299,16 @@ class EntryNavigationHelper(QObject):
         return False
 
     def eventFilter(self, watched: QObject, event: QEvent):  # noqa: N802
+        if self.handle_navigation(watched, event):
+            return True
+        return super().eventFilter(watched, event)
+
+    def handle_navigation(self, watched: QObject, event: QEvent) -> bool:
         if event.type() != QEvent.KeyPress:
-            return super().eventFilter(watched, event)
+            return False
 
         key = int(event.key())
-        modifiers = int(event.modifiers())
+        modifiers = qt_enum_value(event.modifiers())
         nav_keys = {
             Qt.Key_Return,
             Qt.Key_Enter,
@@ -240,18 +320,14 @@ class EntryNavigationHelper(QObject):
             Qt.Key_Right,
         }
         if key not in nav_keys:
-            return super().eventFilter(watched, event)
+            return False
 
         if watched in (self.table, self.table.viewport()):
-            if self._handle_table_key(key, modifiers):
-                return True
-            return super().eventFilter(watched, event)
+            return self._handle_table_key(key, modifiers)
 
         pos = self._editor_positions.get(id(watched))
         if pos is None:
-            return super().eventFilter(watched, event)
+            return False
         row, col = pos
-        if self._handle_editor_key(watched, row, col, key, modifiers):
-            return True
-        return super().eventFilter(watched, event)
+        return self._handle_editor_key(watched, row, col, key, modifiers)
 

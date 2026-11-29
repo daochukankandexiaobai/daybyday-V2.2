@@ -68,8 +68,9 @@ class TeamService:
         team_id: int,
         settlement_cycle_code: str,
         settlement_cycle_rule_key: str = "",
+        include_inactive: bool = False,
     ) -> list[dict]:
-        members = self.account_manager_repo.list_by_team(team_id)
+        members = self.account_manager_repo.list_by_team(team_id, include_inactive=include_inactive)
         target_rows = self.cycle_target_repo.list_targets(
             team_id,
             settlement_cycle_code,
@@ -135,6 +136,16 @@ class TeamService:
 
         if not normalized_members:
             return False, "客户经理名单不能为空", None
+
+        if team_id:
+            conflict = self.team_repo.find_by_identity(
+                region=region,
+                team_name=team_name,
+                team_manager_name=team_manager_name,
+                include_inactive=True,
+            )
+            if conflict is not None and int(conflict.get("id", 0) or 0) != int(team_id):
+                return False, "已存在相同区域/团队/团队经理组合的团队", None
 
         now = now_iso()
         resolved_rule_key = self._resolve_cycle_rule_key(settlement_cycle_rule_key)

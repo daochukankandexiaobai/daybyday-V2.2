@@ -306,9 +306,6 @@ class TeamRepository(BaseRepository):
             conn.commit()
             return int(cursor.rowcount or 0) > 0
 
-    def hard_delete_team(self, team_id: int) -> bool:
-        return False
-
     def count_related_data(self, team_id: int) -> dict[str, int]:
         team = self.get_by_id(team_id, include_inactive=True) or {}
         team_name = str(team.get("team_name", "")).strip()
@@ -457,14 +454,18 @@ class AccountManagerRepository(BaseRepository):
                 ).fetchone()
                 preferred_row = self._row_to_dict(preferred_row_raw)
 
-                if preferred_row is not None and int(preferred_row.get("team_id", 0) or 0) == team_id:
+                if (
+                    preferred_row is not None
+                    and int(preferred_row.get("team_id", 0) or 0) == team_id
+                    and str(preferred_row.get("account_manager_name", "") or "").strip() == name
+                ):
                     conn.execute(
                         """
                         UPDATE account_managers
-                        SET account_manager_name = ?, is_active = 1, updated_at = ?
+                        SET is_active = 1, updated_at = ?
                         WHERE id = ?
                         """,
-                        (name, now, preferred_id),
+                        (now, preferred_id),
                     )
                     conn.commit()
                     return preferred_id
@@ -680,30 +681,6 @@ class WeeklyTargetRepository(BaseRepository):
                 LEFT JOIN account_managers am ON am.id = wt.account_manager_id
                 WHERE {where}
                 ORDER BY wt.week_index ASC, am.account_manager_name ASC, wt.account_manager_id ASC
-                """.format(where=where),
-                params,
-            ).fetchall()
-            return [dict(row) for row in rows]
-
-    def list_targets_for_manager_cycle(
-        self,
-        team_id: int,
-        account_manager_id: int,
-        settlement_cycle_code: str,
-        settlement_cycle_rule_key: str = "",
-    ) -> list[dict[str, Any]]:
-        where = "team_id = ? AND account_manager_id = ? AND settlement_cycle_code = ?"
-        params: list[Any] = [team_id, account_manager_id, settlement_cycle_code]
-        if str(settlement_cycle_rule_key or "").strip():
-            where += " AND settlement_cycle_rule_key = ?"
-            params.append(str(settlement_cycle_rule_key).strip())
-        with self.db.get_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT *
-                FROM weekly_targets
-                WHERE {where}
-                ORDER BY week_index ASC
                 """.format(where=where),
                 params,
             ).fetchall()
@@ -1056,19 +1033,6 @@ class DailyRecordRepository(BaseRepository):
             conn.commit()
             return int(cursor.rowcount or 0) > 0
 
-    def delete_by_ids(self, row_ids: list[int]) -> int:
-        normalized = sorted({int(x) for x in row_ids if int(x) > 0})
-        if not normalized:
-            return 0
-        placeholders = ",".join(["?" for _ in normalized])
-        with self.db.get_connection() as conn:
-            cursor = conn.execute(
-                f"DELETE FROM daily_records WHERE id IN ({placeholders})",
-                normalized,
-            )
-            conn.commit()
-            return int(cursor.rowcount or 0)
-
     def list_team_day_records(self, team_id: int, record_date: str) -> list[dict[str, Any]]:
         with self.db.get_connection() as conn:
             rows = conn.execute(
@@ -1105,6 +1069,32 @@ class DailyRecordRepository(BaseRepository):
                 [team_id, account_manager_id, *normalized_dates],
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def list_team_recorded_dates(self, team_id: int, start_date: str, end_date: str) -> set[str]:
+        with self.db.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT record_date
+                FROM daily_records
+                WHERE team_id = ?
+                  AND record_date BETWEEN ? AND ?
+                """,
+                (int(team_id or 0), str(start_date or "").strip(), str(end_date or "").strip()),
+            ).fetchall()
+            return {str(row["record_date"]) for row in rows if row["record_date"]}
+
+    def get_manager_first_record_date(self, team_id: int, account_manager_id: int) -> str:
+        with self.db.get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT MIN(record_date) AS first_date
+                FROM daily_records
+                WHERE team_id = ?
+                  AND account_manager_id = ?
+                """,
+                (int(team_id or 0), int(account_manager_id or 0)),
+            ).fetchone()
+            return str(row["first_date"] or "").strip() if row is not None else ""
 
     def list_team_manager_ids_with_records(
         self,
@@ -1197,70 +1187,6 @@ class DailyRecordRepository(BaseRepository):
     def list_all_records(self, start_date: str, end_date: str, source_type: str = "") -> list[dict[str, Any]]:
         return self.list_records(start_date=start_date, end_date=end_date, source_type=source_type)
 
-    def list_for_export(self, team_id: int, start_date: str, end_date: str) -> list[dict[str, Any]]:
-        return self.list_records(start_date=start_date, end_date=end_date, team_id=team_id)
-
-    def get_cycle_codes_in_range(self, start_date: str, end_date: str, team_id: int | None = None) -> list[str]:
-        where = ["record_date BETWEEN ? AND ?"]
-        params: list[Any] = [start_date, end_date]
-        if team_id is not None and team_id > 0:
-            where.append("team_id = ?")
-            params.append(team_id)
-
-        sql = f"""
-            SELECT DISTINCT settlement_cycle_code
-            FROM daily_records
-            WHERE {' AND '.join(where)}
-            ORDER BY settlement_cycle_code ASC
-        """
-        with self.db.get_connection() as conn:
-            rows = conn.execute(sql, params).fetchall()
-            return [str(row["settlement_cycle_code"] or "") for row in rows if str(row["settlement_cycle_code"] or "")]
-
-    def summarize(
-        self,
-        start_date: str,
-        end_date: str,
-        team_id: int | None = None,
-        account_manager_id: int | None = None,
-    ) -> dict[str, Any]:
-        where = ["record_date BETWEEN ? AND ?"]
-        params: list[Any] = [start_date, end_date]
-
-        if team_id is not None and team_id > 0:
-            where.append("team_id = ?")
-            params.append(team_id)
-        if account_manager_id is not None and account_manager_id > 0:
-            where.append("account_manager_id = ?")
-            params.append(account_manager_id)
-
-        sql = f"""
-            SELECT
-                COUNT(*) AS record_count,
-                COALESCE(SUM(repayment_amount_daily), 0) AS repayment_amount_daily,
-                COALESCE(SUM(loan_amount_daily), 0) AS loan_amount_daily,
-                COALESCE(SUM(intention_daily), 0) AS intention_daily,
-                COALESCE(SUM(wechat_count_daily), 0) AS wechat_count_daily,
-                COALESCE(SUM(visit_count_daily), 0) AS visit_count_daily,
-                COALESCE(SUM(invalid_visit_count_daily), 0) AS invalid_visit_count_daily,
-                COALESCE(SUM(signing_count_daily), 0) AS signing_count_daily,
-                COALESCE(SUM(quality_visit_count_daily), 0) AS quality_visit_count_daily,
-                COALESCE(SUM(approval_customer_count_daily), 0) AS approval_customer_count_daily,
-                COALESCE(SUM(repayment_customer_count_daily), 0) AS repayment_customer_count_daily,
-                COALESCE(SUM(debt_case_submit_count_daily), 0) AS debt_case_submit_count_daily,
-                COALESCE(SUM(debt_case_repayment_count_daily), 0) AS debt_case_repayment_count_daily,
-                COALESCE(SUM(debt_case_repayment_amount_daily), 0) AS debt_case_repayment_amount_daily,
-                COALESCE(SUM(large_order_repayment_count_daily), 0) AS large_order_repayment_count_daily,
-                COALESCE(SUM(large_order_repayment_amount_daily), 0) AS large_order_repayment_amount_daily,
-                COALESCE(SUM(four_star_customer_count_daily), 0) AS four_star_customer_count_daily,
-                COALESCE(SUM(five_star_customer_count_daily), 0) AS five_star_customer_count_daily
-            FROM daily_records
-            WHERE {' AND '.join(where)}
-        """
-        with self.db.get_connection() as conn:
-            row = conn.execute(sql, params).fetchone()
-            return dict(row)
-
     def list_distinct_account_manager_names(self, start_date: str, end_date: str) -> list[str]:
         with self.db.get_connection() as conn:
             rows = conn.execute(
@@ -1293,11 +1219,6 @@ class SettingsRepository(BaseRepository):
                 (key, value),
             )
             conn.commit()
-
-    def all_settings(self) -> dict[str, str]:
-        with self.db.get_connection() as conn:
-            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
-            return {row["key"]: row["value"] for row in rows}
 
 
 class SettlementCycleRuleRepository(BaseRepository):
@@ -1517,17 +1438,30 @@ class SettlementCycleRuleRepository(BaseRepository):
             )
             conn.commit()
 
-    def lock_active_rule(self, operator: str, now: str) -> bool:
+    def lock_active_rule(self, operator: str, now: str, rule_key: str = "") -> bool:
+        clean_key = str(rule_key or "").strip()
         with self.db.get_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT id, is_locked
-                FROM settlement_cycle_rules
-                WHERE is_active = 1
-                ORDER BY effective_from DESC, id DESC
-                LIMIT 1
-                """
-            ).fetchone()
+            if clean_key:
+                row = conn.execute(
+                    """
+                    SELECT id, is_locked
+                    FROM settlement_cycle_rules
+                    WHERE is_active = 1
+                      AND rule_key = ?
+                    LIMIT 1
+                    """,
+                    (clean_key,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT id, is_locked
+                    FROM settlement_cycle_rules
+                    WHERE is_active = 1
+                    ORDER BY effective_from DESC, id DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
             if row is None:
                 return False
             if int(row["is_locked"] or 0) == 1:
@@ -1542,6 +1476,77 @@ class SettlementCycleRuleRepository(BaseRepository):
             )
             conn.commit()
             return True
+
+    def get_rule_by_id(self, rule_id: int) -> dict[str, Any] | None:
+        with self.db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM settlement_cycle_rules WHERE id = ? AND is_active = 1 LIMIT 1",
+                (int(rule_id),),
+            ).fetchone()
+            return self._row_to_dict(row)
+
+    def count_rule_references(self, rule_key: str) -> dict[str, int]:
+        clean_key = str(rule_key or "").strip()
+        counts = {"daily_records": 0, "weekly_targets": 0, "cycle_targets": 0}
+        if not clean_key:
+            return counts
+        with self.db.get_connection() as conn:
+            for table_name in ("daily_records", "weekly_targets", "cycle_targets"):
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM {} WHERE settlement_cycle_rule_key = ?".format(table_name),
+                    (clean_key,),
+                ).fetchone()
+                counts[table_name] = int(row["cnt"] or 0) if row is not None else 0
+        return counts
+
+    def update_scheduled_rule(
+        self,
+        rule_id: int,
+        rule_mode: str,
+        start_day: int,
+        effective_from: str,
+        operator: str,
+        now: str,
+    ) -> bool:
+        clean_date = str(effective_from or "").strip()
+        with self.db.get_connection() as conn:
+            conflict = conn.execute(
+                """
+                SELECT 1 FROM settlement_cycle_rules
+                WHERE is_active = 1 AND effective_from = ? AND id != ?
+                LIMIT 1
+                """,
+                (clean_date, int(rule_id)),
+            ).fetchone()
+            if conflict is not None:
+                return False
+            cursor = conn.execute(
+                """
+                UPDATE settlement_cycle_rules
+                SET rule_mode = ?, start_day = ?, effective_from = ?,
+                    updated_at = ?, updated_by = ?
+                WHERE id = ? AND is_active = 1
+                """,
+                (
+                    str(rule_mode or "").strip(),
+                    int(start_day),
+                    clean_date,
+                    now,
+                    str(operator or "admin"),
+                    int(rule_id),
+                ),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0) > 0
+
+    def delete_rule_by_id(self, rule_id: int) -> bool:
+        with self.db.get_connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM settlement_cycle_rules WHERE id = ? AND is_active = 1",
+                (int(rule_id),),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0) > 0
 
 
 class AdminUserRepository(BaseRepository):

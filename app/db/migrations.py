@@ -1,8 +1,8 @@
 ﻿from __future__ import annotations
 
-from datetime import datetime
-
+from app import APP_VERSION
 from app.config.field_compat import default_template_fields
+from app.utils.date_utils import now_iso
 from app.utils.hash_utils import generate_salt, hash_password
 from app.utils.log_utils import get_logger
 
@@ -12,7 +12,7 @@ DEFAULT_TEMPLATE_VERSION = "2026.04.01"
 SCHEMA_VERSION = "1.7"
 BUSINESS_RULES_VERSION = "1.3"
 DAILY_RECORD_MAINTENANCE_VERSION = "1"
-FIELD_CONFIG_DEFAULTS_VERSION = "1"
+FIELD_CONFIG_DEFAULTS_VERSION = "2"
 
 DAILY_RECORD_MAINTENANCE_KEY = "daily_record_maintenance_version"
 FIELD_CONFIG_DEFAULTS_KEY = "field_config_defaults_version"
@@ -23,10 +23,6 @@ DEFAULT_TEMPLATE_FIELDS = [
     (item["field_key"], item["field_label"], item["field_type"], item["is_required"], item["display_order"])
     for item in default_template_fields(include_future=False)
 ]
-
-
-def _now_str() -> str:
-    return datetime.now().isoformat(timespec="seconds")
 
 
 def _table_columns(conn, table_name: str) -> set[str]:
@@ -1064,7 +1060,7 @@ def _bootstrap_settlement_cycle_rule(conn, now: str) -> None:
 
 
 def _bootstrap_defaults(conn) -> None:
-    now = _now_str()
+    now = now_iso()
     cursor = conn.cursor()
 
     cursor.execute("SELECT COUNT(1) AS c FROM admin_users")
@@ -1082,7 +1078,7 @@ def _bootstrap_defaults(conn) -> None:
     defaults = {
         "company_name": "示例公司",
         "default_export_dir": "",
-        "app_version": "1.1-win7",
+        "app_version": APP_VERSION,
         "strict_template_mode": "1",
         "view_scale_mode": "auto",
         "view_scale_factor": "1.00",
@@ -1162,16 +1158,30 @@ def _bootstrap_defaults(conn) -> None:
         (BUSINESS_RULES_VERSION,),
     )
 
-    team_row = cursor.execute(
-        "SELECT id FROM teams WHERE is_active = 1 ORDER BY id LIMIT 1"
-    ).fetchone()
-    team_id = int(team_row["id"]) if team_row is not None else 0
+    existing_team_id_raw = _get_app_setting(conn, "current_team_id")
+    valid_current_team_id = 0
+    try:
+        parsed_current = int(existing_team_id_raw)
+    except (TypeError, ValueError):
+        parsed_current = 0
+    if parsed_current > 0:
+        active_current = cursor.execute(
+            "SELECT id FROM teams WHERE id = ? AND is_active = 1 LIMIT 1",
+            (parsed_current,),
+        ).fetchone()
+        if active_current is not None:
+            valid_current_team_id = int(active_current["id"])
 
-    cursor.execute(
-        "INSERT INTO app_settings (key, value) VALUES ('current_team_id', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (str(team_id),),
-    )
+    if valid_current_team_id <= 0:
+        team_row = cursor.execute(
+            "SELECT id FROM teams WHERE is_active = 1 ORDER BY id LIMIT 1"
+        ).fetchone()
+        team_id = int(team_row["id"]) if team_row is not None else 0
+        cursor.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('current_team_id', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(team_id),),
+        )
 
     _bootstrap_settlement_cycle_rule(conn, now)
 

@@ -2,18 +2,26 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.ui.motion import animate_number_label
+from app.ui.primitives import CardFrame, Separator
+from app.ui.tabs.entry_navigation_helper import EntryNavigationHelper
+from app.ui.theme import BG_SUBTLE
+from app.ui.ui_helpers import batch_table_update
+from app.ui.widgets.toast import ToastManager, show_window_toast
 from app.utils.date_utils import today_str
+from app.utils.format_utils import format_int_display, format_money_display
 from app.utils.qt_compat import (
+    QBrush,
+    QColor,
     QComboBox,
     QDialog,
-    QFrame,
-    QGridLayout,
-    QGroupBox,
     QHeaderView,
     QHBoxLayout,
+    QKeySequence,
     QLabel,
     QMessageBox,
     QPushButton,
+    QShortcut,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -21,6 +29,7 @@ from app.utils.qt_compat import (
     QWidget,
     Qt,
     Signal,
+    dialog_exec,
 )
 from app.utils.validators import (
     validate_non_negative_decimal_input,
@@ -55,97 +64,110 @@ class WeeklyTargetDialog(QDialog):
         self.was_saved = False
         self._loading = False
         self._dirty = False
+        self._saved_values = ()
 
         self._build_ui()
+        self.toast_manager = ToastManager(self)
         self.reload_data()
 
     def _build_ui(self) -> None:
         self.setWindowTitle("周期目标设置")
         self.setModal(True)
-        self.resize(760, 620)
+        self.resize(780, 620)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
 
-        self.info_group = QGroupBox("周期信息")
-        info_layout = QGridLayout(self.info_group)
-        info_layout.setContentsMargins(10, 8, 10, 8)
-        info_layout.setHorizontalSpacing(14)
-        info_layout.setVerticalSpacing(6)
-
+        # Compact 2-row summary header card (no tall 4-row Qt4 QGroupBox)
+        self.info_group = CardFrame(margins=(14, 10, 14, 10), spacing=6, parent=self)
+        row1 = QHBoxLayout()
+        row1.setSpacing(12)
         self.team_label = QLabel("-")
+        self.team_label.setObjectName("cardTitle")
         self.manager_label = QLabel("-")
+        self.manager_label.setObjectName("summaryTitle")
         self.cycle_label = QLabel("-")
+        self.cycle_label.setProperty("pillRole", "primary")
         self.range_label = QLabel("-")
+        self.range_label.setObjectName("summaryTitle")
         self.week_count_label = QLabel("-")
+        self.week_count_label.setProperty("pillRole", "neutral")
+
+        row1.addWidget(self.team_label)
+        row1.addWidget(self.manager_label)
+        row1.addStretch(1)
+        row1.addWidget(self.cycle_label)
+        row1.addWidget(self.range_label)
+        row1.addWidget(self.week_count_label)
+        self.info_group.content_layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.prev_week_btn = QPushButton("◀ 上一周")
+        self.prev_week_btn.setProperty("buttonRole", "secondary")
+        self.prev_week_btn.setProperty("buttonSize", "sm")
+        self.week_combo = QComboBox()
+        self.week_combo.setMinimumWidth(120)
+        self.next_week_btn = QPushButton("下一周 ▶")
+        self.next_week_btn.setProperty("buttonRole", "secondary")
+        self.next_week_btn.setProperty("buttonSize", "sm")
         self.current_week_label = QLabel("-")
         self.current_week_label.setObjectName("currentWeekValue")
         self.current_week_range_label = QLabel("-")
-        self.current_week_range_label.setObjectName("currentWeekValue")
+        self.current_week_range_label.setObjectName("weekRangeHint")
+        self.week_range_hint = self.current_week_range_label
+        self.this_week_badge = QLabel("本周进行中")
+        self.this_week_badge.setProperty("pillRole", "success")
 
-        info_layout.addWidget(self._title_label("团队名称"), 0, 0)
-        info_layout.addWidget(self.team_label, 0, 1)
-        info_layout.addWidget(self._title_label("团队经理"), 0, 2)
-        info_layout.addWidget(self.manager_label, 0, 3)
-        info_layout.addWidget(self._title_label("当前结算周期"), 1, 0)
-        info_layout.addWidget(self.cycle_label, 1, 1)
-        info_layout.addWidget(self._title_label("结算周期范围"), 1, 2)
-        info_layout.addWidget(self.range_label, 1, 3)
-        info_layout.addWidget(self._title_label("周期周数"), 2, 0)
-        info_layout.addWidget(self.week_count_label, 2, 1)
-        info_layout.addWidget(self._title_label("当前周"), 2, 2)
-        info_layout.addWidget(self.current_week_label, 2, 3)
-        info_layout.addWidget(self._title_label("当前周范围"), 3, 0)
-        info_layout.addWidget(self.current_week_range_label, 3, 1, 1, 3)
-        info_layout.setColumnStretch(1, 1)
-        info_layout.setColumnStretch(3, 1)
-
-        self.week_switch_panel = QWidget()
-        switch_layout = QHBoxLayout(self.week_switch_panel)
-        switch_layout.setContentsMargins(0, 0, 0, 0)
-        switch_layout.setSpacing(8)
-        self.prev_week_btn = QPushButton("上一周")
-        self.prev_week_btn.setProperty("buttonRole", "secondary")
-        self.week_combo = QComboBox()
-        self.next_week_btn = QPushButton("下一周")
-        self.next_week_btn.setProperty("buttonRole", "secondary")
-        self.week_range_hint = QLabel("-")
-        self.week_range_hint.setObjectName("weekRangeHint")
-        switch_layout.addWidget(self.prev_week_btn)
-        switch_layout.addWidget(self.week_combo)
-        switch_layout.addWidget(self.next_week_btn)
-        switch_layout.addWidget(self.week_range_hint, 1)
+        row2.addWidget(self.prev_week_btn)
+        row2.addWidget(self.week_combo)
+        row2.addWidget(self.next_week_btn)
+        row2.addWidget(self.current_week_label)
+        row2.addWidget(self.current_week_range_label, 1)
+        row2.addWidget(self.this_week_badge)
+        self.info_group.content_layout.addLayout(row2)
+        self.week_switch_panel = self.info_group
 
         self.table = QTableWidget(0, 4)
+        self.table.setObjectName("entryTable")
         self.table.setHorizontalHeaderLabels(["客户经理姓名", "本周上门目标", "本周优质目标", "本周回款目标"])
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectItems)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.table.itemChanged.connect(self._on_item_changed)
+        self.navigation_helper = EntryNavigationHelper(
+            self.table, lambda _row, col: self.COL_VISIT <= col <= self.COL_REPAYMENT,
+            self.table.rowCount, self,
+        )
+        self.table.setItemDelegate(self.navigation_helper.build_delegate())
 
-        self.summary_group = QGroupBox("当前周汇总")
-        summary_layout = QHBoxLayout(self.summary_group)
-        summary_layout.setContentsMargins(10, 8, 10, 8)
-        summary_layout.setSpacing(8)
+        # Single-layer 3-column summary strip (NO Card-in-Card!)
+        self.summary_group = CardFrame(margins=(14, 10, 14, 10), spacing=0, parent=self)
+        summary_row = QHBoxLayout()
+        summary_row.setContentsMargins(0, 0, 0, 0)
+        summary_row.setSpacing(14)
         self.visit_total_label = QLabel("0")
         self.quality_visit_total_label = QLabel("0")
         self.repayment_total_label = QLabel("0.00")
-        summary_layout.addWidget(self._summary_card("本周上门目标合计", self.visit_total_label), 1)
-        summary_layout.addWidget(self._summary_card("本周优质目标合计", self.quality_visit_total_label), 1)
-        summary_layout.addWidget(self._summary_card("本周回款目标合计", self.repayment_total_label), 1)
+        summary_row.addWidget(self._summary_metric("本周上门目标合计", self.visit_total_label), 1)
+        summary_row.addWidget(Separator("vertical", self.summary_group))
+        summary_row.addWidget(self._summary_metric("本周优质目标合计", self.quality_visit_total_label), 1)
+        summary_row.addWidget(Separator("vertical", self.summary_group))
+        summary_row.addWidget(self._summary_metric("本周回款目标合计", self.repayment_total_label, emphasis=True), 1)
+        self.summary_group.content_layout.addLayout(summary_row)
 
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 0, 0, 0)
         action_row.setSpacing(8)
-        self.copy_prev_btn = QPushButton("复制上一周目标到当前周")
+        self.copy_prev_btn = QPushButton("复制上一周目标")
         self.copy_prev_btn.setProperty("buttonRole", "secondary")
         self.reset_btn = QPushButton("重置")
         self.reset_btn.setProperty("buttonRole", "secondary")
         self.close_btn = QPushButton("关闭")
         self.close_btn.setProperty("buttonRole", "secondary")
-        self.save_btn = QPushButton("保存")
+        self.save_btn = QPushButton("保存 (Ctrl+S)")
         self.save_btn.setProperty("buttonRole", "primary")
 
         action_row.addWidget(self.copy_prev_btn)
@@ -155,7 +177,6 @@ class WeeklyTargetDialog(QDialog):
         action_row.addWidget(self.save_btn)
 
         root.addWidget(self.info_group)
-        root.addWidget(self.week_switch_panel)
         root.addWidget(self.table, 1)
         root.addWidget(self.summary_group)
         root.addLayout(action_row)
@@ -167,60 +188,46 @@ class WeeklyTargetDialog(QDialog):
         self.reset_btn.clicked.connect(self.on_reset)
         self.close_btn.clicked.connect(self.reject)
         self.save_btn.clicked.connect(self.on_save)
-
-        self.setStyleSheet(
-            "\n".join(
-                [
-                    "QTableWidget { gridline-color: #E3E8EF; alternate-background-color: #FBFCFE; }",
-                    "QHeaderView::section { background: #F1F5F9; color: #243447; font-weight: 700; padding: 6px; border: 1px solid #DCE3EA; }",
-                    "QFrame#targetSummaryCard { background: #F8FAFC; border: 1px solid #E3E8EF; border-radius: 6px; }",
-                    "QLabel#summaryTitle { color: #6C7A89; font-size: 12px; }",
-                    "QLabel#summaryValue { color: #1F2937; font-size: 18px; font-weight: 700; }",
-                    "QLabel#currentWeekValue { color: #A60D1A; font-weight: 700; }",
-                    "QLabel#weekRangeHint { color: #4B5563; }",
-                    "QPushButton[buttonRole='primary'] { background: #A60D1A; color: white; border: 1px solid #A60D1A; border-radius: 4px; padding: 6px 14px; font-weight: 700; }",
-                    "QPushButton[buttonRole='secondary'] { background: #FFFFFF; color: #1F2937; border: 1px solid #CBD5E1; border-radius: 4px; padding: 6px 12px; }",
-                    "QPushButton:disabled { color: #9CA3AF; background: #F3F4F6; border-color: #E5E7EB; }",
-                ]
-            )
-        )
+        self.save_shortcut = QShortcut(QKeySequence.Save, self)
+        self.save_shortcut.activated.connect(self.on_save)
 
     @staticmethod
-    def _title_label(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        label.setStyleSheet("color: #6C7A89; font-weight: 700;")
-        return label
-
-    @staticmethod
-    def _summary_card(title: str, value_label: QLabel) -> QWidget:
-        card = QFrame()
-        card.setObjectName("targetSummaryCard")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(4)
-        title_label = QLabel(title)
+    def _summary_metric(title: str, value_label: QLabel, emphasis: bool = False) -> QWidget:
+        cell = QWidget()
+        cell.setObjectName("kpiCell")
+        cell.setAttribute(Qt.WA_StyledBackground, True)
+        if emphasis:
+            cell.setProperty("kpiEmphasis", True)
+        layout = QVBoxLayout(cell)
+        layout.setContentsMargins(8 if emphasis else 2, 0, 2, 0)
+        layout.setSpacing(2)
+        title_label = QLabel(title, cell)
         title_label.setObjectName("summaryTitle")
         value_label.setObjectName("summaryValue")
+        font = value_label.font()
+        font.setPointSizeF(12.5)
+        font.setBold(True)
+        value_label.setFont(font)
         layout.addWidget(title_label)
         layout.addWidget(value_label)
-        return card
+        return cell
 
     def reload_data(self) -> None:
+        self.navigation_helper.commit_active_editor()
+        if self._dirty and not self._confirm_close():
+            return
         self.weeks = self.weekly_target_service.get_cycle_weeks(
             self.settlement_cycle_code,
             self.settlement_cycle_rule_key,
         )
-        self.current_week_index = self._default_week_index()
         self._populate_week_combo()
-        self._load_current_week()
+        self._load_current_week(self._default_week_index())
 
     def _default_week_index(self) -> int:
         if not self.weeks:
             return 1
-        today = today_str()
         for week in self.weeks:
-            if str(week.get("week_start_date", "")) <= today <= str(week.get("week_end_date", "")):
+            if self._is_current_calendar_week(week):
                 return int(week.get("week_index", 1) or 1)
         return int(self.weeks[0].get("week_index", 1) or 1)
 
@@ -229,7 +236,10 @@ class WeeklyTargetDialog(QDialog):
         self.week_combo.clear()
         for week in self.weeks:
             week_index = int(week.get("week_index", 0) or 0)
-            self.week_combo.addItem(f"第{week_index}周", week_index)
+            title = f"第{week_index}周"
+            if self._is_current_calendar_week(week):
+                title += " · 本周"
+            self.week_combo.addItem(title, week_index)
         self.week_combo.blockSignals(False)
         self._sync_week_combo()
 
@@ -247,61 +257,90 @@ class WeeklyTargetDialog(QDialog):
                 return week
         return {}
 
-    def _load_current_week(self) -> None:
+    @staticmethod
+    def _is_current_calendar_week(week) -> bool:
+        return str(week.get("week_start_date", "")) <= today_str() <= str(week.get("week_end_date", ""))
+
+    def _load_current_week(self, week_index: int | None = None) -> bool:
         if not self.weeks:
+            self.rows = []
             self.table.setRowCount(0)
+            self._saved_values = ()
+            self._dirty = False
             self._refresh_info({})
             self._refresh_summary()
-            return
+            self._refresh_week_buttons()
+            return True
 
+        week_index = self.current_week_index if week_index is None else week_index
+        try:
+            data = self.weekly_target_service.get_week_targets_for_team(
+                team_id=self.team_id,
+                settlement_cycle_code=self.settlement_cycle_code,
+                week_index=week_index,
+                settlement_cycle_rule_key=self.settlement_cycle_rule_key,
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "读取周目标失败", str(exc))
+            return False
+        self.current_week_index = week_index
+        self._sync_week_combo()
         self._loading = True
-        data = self.weekly_target_service.get_week_targets_for_team(
-            team_id=self.team_id,
-            settlement_cycle_code=self.settlement_cycle_code,
-            week_index=self.current_week_index,
-            settlement_cycle_rule_key=self.settlement_cycle_rule_key,
-        )
-        self.rows = list(data.get("rows", []))
-        selected_week = data.get("selected_week") or self._current_week()
-        self._refresh_info(data, selected_week)
-        self._render_table()
-        self._apply_table_columns()
-        self._loading = False
+        try:
+            self.rows = list(data.get("rows", []))
+            selected_week = data.get("selected_week") or self._current_week()
+            self._refresh_info(data, selected_week)
+            with batch_table_update(self.table):
+                self._render_table()
+                self._apply_table_columns()
+            self._saved_values = self._input_values()
+        finally:
+            self._loading = False
         self._dirty = False
         self._refresh_summary()
         self._refresh_week_buttons()
+        return True
 
     def _refresh_info(self, data: dict[str, Any], selected_week: dict[str, Any] | None = None) -> None:
         team = data.get("team") or {}
         selected_week = selected_week or {}
-        self.team_label.setText(str(team.get("team_name", "") or "-"))
-        self.manager_label.setText(str(team.get("team_manager_name", "") or "-"))
-        self.cycle_label.setText(self.settlement_cycle_code or "-")
+        team_name = str(team.get("team_name", "") or "-")
+        mgr_name = str(team.get("team_manager_name", "") or "-")
+        self.team_label.setText(team_name)
+        self.manager_label.setText(f"团队经理：{mgr_name}")
+        cycle_text = self.settlement_cycle_code or "-"
+        if cycle_text != "-" and not cycle_text.endswith("期"):
+            cycle_text = f"{cycle_text}期"
+        self.cycle_label.setText(cycle_text)
         if self.weeks:
             self.range_label.setText(
                 f"{self.weeks[0].get('week_start_date', '')} ~ {self.weeks[-1].get('week_end_date', '')}"
             )
         else:
             self.range_label.setText("-")
-        self.week_count_label.setText(str(len(self.weeks)))
-        self.current_week_label.setText(f"第{self.current_week_index}周")
-        week_range = f"{selected_week.get('week_start_date', '')} ~ {selected_week.get('week_end_date', '')}"
+        self.week_count_label.setText(f"共 {len(self.weeks)} 周")
+        self.current_week_label.setText(f"第{self.current_week_index}周" if selected_week else "-")
+        week_range = f"{selected_week['week_start_date']} ~ {selected_week['week_end_date']}" if selected_week else "-"
         self.current_week_range_label.setText(week_range)
-        self.week_range_hint.setText(f"当前周范围：{week_range}")
+        self.this_week_badge.setVisible(self._is_current_calendar_week(selected_week))
 
     def _refresh_week_buttons(self) -> None:
         indexes = [int(week.get("week_index", 0) or 0) for week in self.weeks]
         self.prev_week_btn.setEnabled(bool(indexes) and self.current_week_index > min(indexes))
         self.next_week_btn.setEnabled(bool(indexes) and self.current_week_index < max(indexes))
         self.copy_prev_btn.setEnabled(bool(indexes) and self.current_week_index > min(indexes))
+        self.save_btn.setEnabled(bool(indexes) and bool(self.rows))
+        self.reset_btn.setEnabled(bool(indexes))
 
     def _render_table(self) -> None:
-        self.table.blockSignals(True)
+        readonly_bg = QBrush(QColor(BG_SUBTLE))
         self.table.setRowCount(len(self.rows))
         for row_idx, row in enumerate(self.rows):
             name_item = QTableWidgetItem(str(row.get("account_manager_name", "")))
+            name_item.setTextAlignment(Qt.AlignCenter)
             name_item.setData(Qt.UserRole, int(row.get("account_manager_id", 0) or 0))
             name_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+            name_item.setBackground(readonly_bg)
             self.table.setItem(row_idx, self.COL_MANAGER, name_item)
 
             values = [
@@ -311,21 +350,18 @@ class WeeklyTargetDialog(QDialog):
             ]
             for col, text in values:
                 item = QTableWidgetItem(text)
-                item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                item.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(row_idx, col, item)
-        self.table.blockSignals(False)
 
     def _apply_table_columns(self) -> None:
         header = self.table.horizontalHeader()
-        header.setStretchLastSection(True)
-        widths = {
-            self.COL_MANAGER: 150,
-            self.COL_VISIT: 110,
-            self.COL_QUALITY_VISIT: 120,
-            self.COL_REPAYMENT: 120,
-        }
-        for col, width in widths.items():
-            header.setSectionResizeMode(col, QHeaderView.Fixed)
+        header.setSectionResizeMode(self.COL_MANAGER, QHeaderView.Stretch)
+        for col, width in (
+            (self.COL_VISIT, 140),
+            (self.COL_QUALITY_VISIT, 140),
+            (self.COL_REPAYMENT, 180),
+        ):
+            header.setSectionResizeMode(col, QHeaderView.Interactive)
             header.resizeSection(col, width)
         self.table.verticalHeader().setDefaultSectionSize(30)
 
@@ -349,8 +385,14 @@ class WeeklyTargetDialog(QDialog):
 
     def _on_item_changed(self, *_args) -> None:
         if not self._loading:
-            self._dirty = True
+            self._dirty = self._input_values() != self._saved_values
         self._refresh_summary()
+
+    def _input_values(self):
+        return tuple(
+            tuple(self._cell_text(row, col) for col in range(self.COL_VISIT, self.COL_REPAYMENT + 1))
+            for row in range(self.table.rowCount())
+        )
 
     def _refresh_summary(self, *_args) -> None:
         visit_total = 0
@@ -364,9 +406,9 @@ class WeeklyTargetDialog(QDialog):
             ok, value, _ = validate_non_negative_decimal_input(self._cell_text(row, self.COL_REPAYMENT))
             repayment_total += value if ok else 0.0
 
-        self.visit_total_label.setText(str(visit_total))
-        self.quality_visit_total_label.setText(str(quality_total))
-        self.repayment_total_label.setText(f"{repayment_total:.2f}")
+        animate_number_label(self.visit_total_label, visit_total, lambda value: format_int_display(value))
+        animate_number_label(self.quality_visit_total_label, quality_total, lambda value: format_int_display(value))
+        animate_number_label(self.repayment_total_label, repayment_total, lambda value: format_money_display(value))
 
     def _has_non_zero_values(self) -> bool:
         for row in range(self.table.rowCount()):
@@ -414,6 +456,9 @@ class WeeklyTargetDialog(QDialog):
         return True, "ok", rows
 
     def _save_current_week(self, show_message: bool) -> bool:
+        self.navigation_helper.commit_active_editor()
+        if not self.rows:
+            return False
         ok, message, rows = self._collect_rows()
         if not ok:
             QMessageBox.warning(self, "校验失败", message)
@@ -433,13 +478,12 @@ class WeeklyTargetDialog(QDialog):
 
         self.was_saved = True
         self._dirty = False
+        self._saved_values = self._input_values()
         self.targets_saved.emit()
         self._load_current_week()
         if show_message:
-            QMessageBox.information(
-                self,
-                "保存成功",
-                f"第{self.current_week_index}周目标已保存。\n\n保存记录数：{result.get('saved_count', 0)}",
+            show_window_toast(
+                self, f"第{self.current_week_index}周目标已保存，共 {result.get('saved_count', 0)} 条。", "success",
             )
         return True
 
@@ -455,7 +499,7 @@ class WeeklyTargetDialog(QDialog):
         discard_btn = box.addButton("放弃修改并切换", QMessageBox.DestructiveRole)
         cancel_btn = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(save_btn)
-        box.exec_()
+        dialog_exec(box)
         clicked = box.clickedButton()
         if clicked == save_btn:
             return "save"
@@ -467,13 +511,17 @@ class WeeklyTargetDialog(QDialog):
 
     def _request_week_switch(self, target_week_index: int) -> bool:
         target_week_index = int(target_week_index or 0)
+        if target_week_index not in {week["week_index"] for week in self.weeks}:
+            return False
         if target_week_index == self.current_week_index:
             return True
 
+        self.navigation_helper.commit_active_editor()
+        self._sync_week_combo()
         if self._dirty:
             action = self._confirm_unsaved_switch()
             if action == "save":
-                if not self._save_current_week(show_message=False):
+                if not self._save_current_week(show_message=True):
                     self._sync_week_combo()
                     return False
             elif action == "discard":
@@ -482,10 +530,7 @@ class WeeklyTargetDialog(QDialog):
                 self._sync_week_combo()
                 return False
 
-        self.current_week_index = target_week_index
-        self._sync_week_combo()
-        self._load_current_week()
-        return True
+        return self._load_current_week(target_week_index)
 
     def on_prev_week(self) -> None:
         self._request_week_switch(self.current_week_index - 1)
@@ -502,15 +547,16 @@ class WeeklyTargetDialog(QDialog):
         self._request_week_switch(target_week_index)
 
     def on_copy_previous_week(self) -> None:
+        self.navigation_helper.commit_active_editor()
         if self.current_week_index <= 1:
             QMessageBox.information(self, "提示", "第1周没有上一周目标可复制")
             return
 
-        if self._has_non_zero_values():
+        if self._dirty or self._has_non_zero_values():
             answer = QMessageBox.question(
                 self,
                 "确认覆盖",
-                "当前周已有非零目标，复制上一周会覆盖当前表格数据。\n\n是否继续？",
+                "当前周已有填写内容，复制上一周会覆盖当前表格数据。\n\n是否继续？",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -528,19 +574,19 @@ class WeeklyTargetDialog(QDialog):
             for row in previous_data.get("rows", [])
         }
 
-        self.table.blockSignals(True)
-        for row_idx in range(self.table.rowCount()):
-            name_item = self.table.item(row_idx, self.COL_MANAGER)
-            manager_id = int(name_item.data(Qt.UserRole) or 0) if name_item is not None else 0
-            source = previous_map.get(manager_id, {})
-            self.table.item(row_idx, self.COL_VISIT).setText(self._format_int(source.get("visit_target")))
-            self.table.item(row_idx, self.COL_QUALITY_VISIT).setText(self._format_int(source.get("quality_visit_target")))
-            self.table.item(row_idx, self.COL_REPAYMENT).setText(self._format_amount(source.get("repayment_target")))
-        self.table.blockSignals(False)
-        self._dirty = True
+        with batch_table_update(self.table):
+            for row_idx in range(self.table.rowCount()):
+                name_item = self.table.item(row_idx, self.COL_MANAGER)
+                manager_id = int(name_item.data(Qt.UserRole) or 0) if name_item is not None else 0
+                source = previous_map.get(manager_id, {})
+                self.table.item(row_idx, self.COL_VISIT).setText(self._format_int(source.get("visit_target")))
+                self.table.item(row_idx, self.COL_QUALITY_VISIT).setText(self._format_int(source.get("quality_visit_target")))
+                self.table.item(row_idx, self.COL_REPAYMENT).setText(self._format_amount(source.get("repayment_target")))
+        self._dirty = self._input_values() != self._saved_values
         self._refresh_summary()
 
     def on_reset(self) -> None:
+        self.navigation_helper.commit_active_editor()
         if self._dirty:
             answer = QMessageBox.question(
                 self,
@@ -554,6 +600,7 @@ class WeeklyTargetDialog(QDialog):
         self._load_current_week()
 
     def _confirm_close(self) -> bool:
+        self.navigation_helper.commit_active_editor()
         if not self._dirty:
             return True
         answer = QMessageBox.question(
@@ -571,6 +618,7 @@ class WeeklyTargetDialog(QDialog):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._confirm_close():
+            super().reject()
             event.accept()
         else:
             event.ignore()

@@ -14,6 +14,7 @@ from app.utils.qt_compat import QColor, QFont, QFontMetrics, QImage, QPainter, Q
 
 from app.utils.file_utils import ensure_dir, sanitize_component
 from app.utils.log_utils import get_logger
+from app.utils.paths import brand_logo_path
 
 
 @dataclass(frozen=True)
@@ -75,12 +76,8 @@ class ReportImageService:
         self.db_manager = db_manager
         self.logo_image = self._load_logo()
 
-    @staticmethod
-    def _logo_path() -> Path:
-        return Path(__file__).resolve().parents[2] / "assets" / "银税logo.png"
-
     def _load_logo(self) -> QImage | None:
-        logo_path = self._logo_path()
+        logo_path = brand_logo_path()
         if not logo_path.exists():
             self.logger.warning("Logo 文件不存在: %s", logo_path)
             return None
@@ -133,7 +130,8 @@ class ReportImageService:
                 rows=section_rows,
                 cell_styles=section_styles,
             )
-            file_name = f"{prefix}_{spec.index:02d}_{spec.file_suffix}.png"
+            safe_suffix = sanitize_component(spec.file_suffix) or "分图"
+            file_name = f"{prefix}_{spec.index:02d}_{safe_suffix}.png"
             file_path = out_dir / file_name
             if not image.save(str(file_path), "PNG"):
                 raise RuntimeError(f"分图保存失败: {file_path}")
@@ -251,6 +249,8 @@ class ReportImageService:
                 for field_key in field_keys
                 if field_key in field_indexes
             )
+            if not column_indexes:
+                continue
             specs.append(
                 ImageSectionSpec(
                     index=profile.index,
@@ -488,7 +488,8 @@ class ReportImageService:
             if is_summary_row:
                 row_font.setBold(True)
             painter.setFont(row_font)
-            for col, text in enumerate(row):
+            for col in range(len(headers)):
+                text = row[col] if col < len(row) else ""
                 w = widths[col]
                 rect = QRect(x, row_top, w, row_h)
                 if not is_summary_row and cell_styles is not None:

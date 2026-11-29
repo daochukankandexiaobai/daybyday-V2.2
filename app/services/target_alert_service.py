@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 from app.db.repositories import SettlementCycleRuleRepository
@@ -14,6 +15,7 @@ class TargetAlertService:
         "ok": "达标",
         "excellent": "超常",
         "no_target": "未设置目标",
+        "not_started": "未开始",
     }
     SUMMARY_ORDER = ("lagging", "warning", "ok", "excellent")
     WORST_STATUS_ORDER = {"lagging": 0, "warning": 1, "ok": 2, "excellent": 3}
@@ -85,7 +87,7 @@ class TargetAlertService:
             return self._get_query_day_alerts(end_date, rows)
         if period_type == "week":
             return self._get_query_week_alerts(start_date, end_date, rows)
-        return self._get_query_cycle_alerts(start_date, rows)
+        return self._get_query_cycle_alerts(start_date, rows, end_date=end_date)
 
     def status_label(self, status_code: str) -> str:
         return self.STATUS_LABELS.get(str(status_code or ""), str(status_code or ""))
@@ -159,6 +161,115 @@ class TargetAlertService:
             )
         return result
 
+    @staticmethod
+    def group_rows_for_alert_export(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        grouped: dict[tuple[int, int], dict[str, Any]] = {}
+        for row in rows:
+            team_id = int(row.get("team_id", 0) or 0)
+            manager_id = int(row.get("account_manager_id", 0) or 0)
+            if team_id <= 0 or manager_id <= 0:
+                continue
+            key = (team_id, manager_id)
+            item = grouped.setdefault(
+                key,
+                {
+                    "team_id": team_id,
+                    "team_name": row.get("team_name_snapshot", ""),
+                    "account_manager_id": manager_id,
+                    "account_manager_name": row.get("account_manager_name_snapshot", ""),
+                    "visit_count": 0,
+                    "quality_visit_count": 0,
+                    "repayment_amount": 0.0,
+                },
+            )
+            item["visit_count"] += int(row.get("visit_count_daily", 0) or 0)
+            item["quality_visit_count"] += int(row.get("quality_visit_count_daily", 0) or 0)
+            item["repayment_amount"] += float(row.get("repayment_amount_daily", 0) or 0)
+        return sorted(
+            grouped.values(),
+            key=lambda item: (str(item.get("team_name", "")), str(item.get("account_manager_name", ""))),
+        )
+
+    def resolve_alert_period_type(
+        self,
+        start_date: str,
+        end_date: str,
+        cross_cycle: bool,
+        mode: str = "",
+    ) -> str:
+        if cross_cycle:
+            return ""
+
+        normalized = str(mode or "").strip()
+        if normalized in {"某日", "某天", "日报", "day", "daily"}:
+            return "day"
+        if normalized in {"周报", "某周", "week", "weekly"}:
+            return "week"
+        if normalized in {"月报", "某月", "month", "monthly"}:
+            return "cycle"
+        if start_date == end_date:
+            return "day"
+
+        start_obj = parse_date(start_date)
+        week = self.settlement_cycle_service.cycle_week_for_date(start_obj)
+        if str(week.get("week_start", "")) == start_date and str(week.get("week_end", "")) == end_date:
+            return "week"
+
+        cycle = self.settlement_cycle_service.cycle_for_date(start_obj)
+        if cycle.start.isoformat() == start_date and cycle.end_inclusive.isoformat() == end_date:
+            return "cycle"
+        return ""
+
+    def build_alert_bundle_for_rows(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        start_date: str,
+        end_date: str,
+        cross_cycle: bool,
+        star_customer_alert_service,
+        mode: str = "",
+    ) -> dict[str, Any]:
+        if star_customer_alert_service is None:
+            return {"alert_summary": {}, "alert_extensions": []}
+
+        grouped_rows = self.group_rows_for_alert_export(rows)
+        if not grouped_rows:
+            return {"alert_summary": {}, "alert_extensions": []}
+
+        period_type = self.resolve_alert_period_type(
+            start_date=start_date,
+            end_date=end_date,
+            cross_cycle=cross_cycle,
+            mode=mode,
+        )
+        target_alerts: dict[str, dict[str, dict[str, Any]]] = {}
+        if period_type:
+            target_alerts = self.get_query_alerts(
+                period_type=period_type,
+                start_date=start_date,
+                end_date=end_date,
+                rows=grouped_rows,
+            )
+
+        star_alerts: dict[str, dict[str, Any]] = {}
+        for row in grouped_rows:
+            team_id = int(row.get("team_id", 0) or 0)
+            manager_id = int(row.get("account_manager_id", 0) or 0)
+            if team_id <= 0 or manager_id <= 0:
+                continue
+            star_alerts[self.row_key(team_id, manager_id)] = star_customer_alert_service.get_star_alert_status_for_range(
+                team_id=team_id,
+                account_manager_id=manager_id,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+        return {
+            "alert_summary": self.summarize_alerts(target_alerts, star_alerts),
+            "alert_extensions": self.build_alert_extension_rows(grouped_rows, target_alerts, star_alerts),
+        }
+
     def _worst_target_status(self, statuses: dict[str, dict[str, Any]]) -> str:
         ranked: list[tuple[int, str]] = []
         for status in statuses.values():
@@ -203,6 +314,9 @@ class TargetAlertService:
         cycle_code = str(week.get("cycle_code", ""))
         rule_key = str(week.get("cycle_rule_key", ""))
         week_index = int(week.get("week_index", 0) or 0)
+        week_start = str(week.get("week_start", "") or start_date)
+        week_end = str(week.get("week_end", "") or end_date)
+        as_of_date = min(date.today(), parse_date(end_date), parse_date(week_end)).isoformat()
 
         target_cache: dict[int, dict[int, dict[str, Any]]] = {}
         result: dict[str, dict[str, dict[str, Any]]] = {}
@@ -219,6 +333,9 @@ class TargetAlertService:
                 statuses[field_key] = self.target_progress_service.calc_week_target_status(
                     actual=row.get(field_key, 0),
                     week_target=week_targets.get(target_key, 0),
+                    week_start_date=week_start,
+                    week_end_date=week_end,
+                    as_of_date=as_of_date,
                 )
             result[self.row_key(team_id, manager_id)] = statuses
         return result
@@ -227,10 +344,14 @@ class TargetAlertService:
         self,
         start_date: str,
         rows: list[dict[str, Any]],
+        end_date: str = "",
     ) -> dict[str, dict[str, dict[str, Any]]]:
         start_obj = parse_date(start_date)
-        cycle_code = self.settlement_cycle_service.cycle_for_date(start_obj).code
+        cycle = self.settlement_cycle_service.cycle_for_date(start_obj)
+        cycle_code = cycle.code
         rule_key = self.settlement_cycle_service.rule_key_for_date(start_obj)
+        end_cap = parse_date(end_date) if str(end_date or "").strip() else cycle.end_inclusive
+        as_of_date = min(date.today(), end_cap, cycle.end_inclusive).isoformat()
         target_cache: dict[int, dict[int, dict[str, Any]]] = {}
         result: dict[str, dict[str, dict[str, Any]]] = {}
         for row in rows:
@@ -246,6 +367,9 @@ class TargetAlertService:
                 statuses[field_key] = self.target_progress_service.calc_cycle_target_status(
                     actual=row.get(field_key, 0),
                     cycle_target=cycle_targets.get(target_key, 0),
+                    cycle_start_date=cycle.start.isoformat(),
+                    cycle_end_date=cycle.end_inclusive.isoformat(),
+                    as_of_date=as_of_date,
                 )
             result[self.row_key(team_id, manager_id)] = statuses
         return result

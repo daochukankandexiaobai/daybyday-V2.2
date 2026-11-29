@@ -3,7 +3,9 @@
 import sys
 from pathlib import Path
 
-from app.utils.qt_compat import QApplication, app_exec
+from app import APP_VERSION
+from app.utils.qt_compat import QApplication, Qt, app_exec
+from app.ui.theme import install_app_font
 
 from app.db.database import DatabaseManager
 from app.db.repositories import (
@@ -198,6 +200,12 @@ def main() -> int:
     logger.info("应用启动")
     install_global_exception_handler()
 
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    app = QApplication(sys.argv)
+    app.setApplicationVersion(APP_VERSION)
+    app.setStyle("Fusion")
+    install_app_font(app, 1.0)
+
     report = collect_runtime_report(Path(__file__).resolve().parent)
     for msg in report.get("warnings", []):
         logger.warning("运行环境提示: %s", msg)
@@ -209,7 +217,6 @@ def main() -> int:
     db_manager.initialize()
     logger.info("数据库初始化完成: %s", db_manager.db_path)
 
-    app = QApplication(sys.argv)
     services = build_services(db_manager)
 
     config_health = services["field_admin_config_service"].get_config_health().get("summary", {})

@@ -36,10 +36,10 @@ class ViewScaleService:
     def auto_factor(screen_width: int | None) -> float:
         if screen_width is None:
             return 1.0
-        if screen_width <= 1366:
-            return 0.70
-        if screen_width >= 1920:
-            return 1.30
+        if screen_width <= 1280:
+            return 0.85
+        if screen_width >= 2201:
+            return 1.15
         return 1.00
 
     def save_mode(self, mode: str, effective_factor: float) -> None:

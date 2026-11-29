@@ -1,5 +1,8 @@
 ﻿from __future__ import annotations
 
+from app.ui.primitives import CardFrame
+from app.ui.ui_helpers import batch_table_update, configure_date_edit, fit_table_columns
+from app.ui.widgets.empty_state import EmptyStateOverlay
 from app.utils.qt_compat import QDate
 from app.utils.qt_compat import (
     QDateEdit,
@@ -24,55 +27,67 @@ class ConflictTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(8)
 
+        filter_card = CardFrame(margins=(12, 8, 12, 8), spacing=6, parent=self)
         filters = QHBoxLayout()
+        filters.setContentsMargins(0, 0, 0, 0)
+        filters.setSpacing(8)
         filters.addWidget(QLabel("开始日期"))
-        self.start_date = QDateEdit()
-        self.start_date.setCalendarPopup(True)
+        self.start_date = configure_date_edit(QDateEdit())
         self.start_date.setDate(QDate.currentDate().addMonths(-1))
 
         filters.addWidget(self.start_date)
         filters.addWidget(QLabel("结束日期"))
-        self.end_date = QDateEdit()
-        self.end_date.setCalendarPopup(True)
+        self.end_date = configure_date_edit(QDateEdit())
         self.end_date.setDate(QDate.currentDate())
 
         filters.addWidget(self.end_date)
-        self.query_btn = QPushButton("查询冲突")
+        filters.addStretch(1)
         self.reset_btn = QPushButton("重置")
-        filters.addWidget(self.query_btn)
+        self.reset_btn.setProperty("buttonRole", "secondary")
+        self.query_btn = QPushButton("查询冲突")
+        self.query_btn.setProperty("buttonRole", "primary")
         filters.addWidget(self.reset_btn)
-        filters.addStretch()
+        filters.addWidget(self.query_btn)
+        filter_card.content_layout.addLayout(filters)
 
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
             [
-                "import_time",
-                "file_name",
-                "team_name",
-                "settlement_cycle_code",
-                "file_path",
-                "export_id",
-                "template_version",
-                "result",
-                "message",
+                "导入时间", "文件名", "团队", "结算周期", "文件路径", "导出ID", "模板版本", "结果", "详情",
             ]
         )
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.empty_overlay = EmptyStateOverlay(self.table, "当前时间范围无冲突记录")
 
-        root.addLayout(filters)
-        root.addWidget(self.table)
+        root.addWidget(filter_card)
+        root.addWidget(self.table, 1)
 
         self.query_btn.clicked.connect(self.on_query)
         self.reset_btn.clicked.connect(self.on_reset)
+        self._fit_table_columns()
+
+    def _fit_table_columns(self) -> None:
+        fit_table_columns(self.table, min_width=92, max_width=260, padding=28)
+
+    def apply_view_scale(self, factor: float) -> None:
+        for edit in (self.start_date, self.end_date):
+            configure_date_edit(edit, factor)
+        self._fit_table_columns()
 
     def on_query(self) -> None:
         rows = self.import_service.list_conflict_logs(
             start_date=self.start_date.date().toString("yyyy-MM-dd"),
             end_date=self.end_date.date().toString("yyyy-MM-dd"),
         )
+        with batch_table_update(self.table):
+            self._fill_rows(rows)
+
+    def _fill_rows(self, rows) -> None:
         self.table.setRowCount(len(rows))
         for row_idx, row in enumerate(rows):
             values = [
@@ -87,8 +102,11 @@ class ConflictTab(QWidget):
                 row.get("message", ""),
             ]
             for col_idx, value in enumerate(values):
-                self.table.setItem(row_idx, col_idx, QTableWidgetItem(str(value)))
-        self.table.resizeColumnsToContents()
+                item = QTableWidgetItem(str(value))
+                if col_idx in (4, 8):
+                    item.setToolTip(str(value))
+                self.table.setItem(row_idx, col_idx, item)
+        self._fit_table_columns()
 
     def on_reset(self) -> None:
         self.start_date.setDate(QDate.currentDate().addMonths(-1))
